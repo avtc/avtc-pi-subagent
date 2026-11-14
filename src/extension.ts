@@ -16,7 +16,7 @@ import * as fs from "node:fs";
 import { homedir } from "node:os";
 import * as path from "node:path";
 import { Type } from "@earendil-works/pi-ai/compat";
-import type { ExtensionAPI, ToolDefinition } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext, ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { Container, Text } from "@earendil-works/pi-tui";
 import type { AgentConfig, AgentDiscoveryResult } from "./agents.js";
 import {
@@ -29,6 +29,7 @@ import {
 } from "./agents.js";
 import { detectIntegrationCollisions, formatCollisionMessage } from "./collision-detection.js";
 import { getSubagentConcurrency } from "./concurrency.js";
+import { controlParamsFor, createControlTool } from "./control-tool.js";
 import {
   type DispatchEnv,
   MAX_PARALLEL_TASKS,
@@ -499,6 +500,7 @@ export default function subagentExtension(pi: ExtensionAPI): void {
         "Calls run in the background: the tool returns subagent ids and session files immediately, and one report per call arrives later as a follow-up message.",
       );
     }
+    if (isRootSession()) parts.push("Use subagent_control to list, steer, stop, or continue subagents.");
     return parts.join(" ");
   };
 
@@ -507,6 +509,155 @@ export default function subagentExtension(pi: ExtensionAPI): void {
    *  until the first refresh (dispatch then computes it from its own context). */
   let allowedModelsSnapshot: { models: AllowedModels } | null = NO_ALLOWED_MODELS_SNAPSHOT;
 
+  /** Everything a dispatch needs from the calling tool's context: agent discovery, visibility
+   *  globs, model resolution, fork-session branching, and the shared run options. */
+  const createDispatchContext = (ctx: ExtensionContext) => {
+    const discovery: AgentDiscoveryResult = _cachedDiscover(ctx.cwd);
+    const agents = discovery.agents;
+
+    // Load merged visibility globs ONCE per dispatch (cache HIT — no disk re-read). Used by
+    // the error-response listings AND threaded into runSingleAgent (disabled = spawn-rejected,
+    // hidden = unknown-agent list excludes them).
+    const { hidden: hiddenGlobs, disabled: disabledGlobs } = loadVisibilityGlobs();
+
+    const runId = randomUUID().slice(0, 8);
+
+    // Capture parent session model for fork fallback
+    const parentModel = ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined;
+
+    /** Build the RunSingleAgentOptions shared by all three dispatch modes. The per-site fields
+     *  (resolved model + provenance, fork session file, context window) vary; the rest (parent
+     *  model, the shared prompt-transformer pipeline, and the config-driven visibility globs
+     *  threaded so disabled agents are spawn-rejected and hidden agents stay out of error
+     *  listings) is common, so it lives here once. */
+    const buildRunOptions = (
+      resolved: ResolvedSubagentModel,
+      forkSessionFile: string | undefined,
+      sessionFile: string,
+    ): RunSingleAgentOptions => ({
+      modelOverride: resolved.model,
+      modelIgnored: resolved.ignored,
+      forkSessionFile,
+      sessionFile,
+      parentModel,
+      contextWindow: resolveContextWindow(resolved.model, ctx.modelRegistry),
+      transformPrompt: async (sp, transformCtx) => {
+        let result = sp;
+        for (const fn of _promptTransformers) result = await fn(result, transformCtx);
+        return result;
+      },
+      disabledAgentGlobs: disabledGlobs,
+      hiddenAgentGlobs: hiddenGlobs,
+    });
+
+    const makeDetails =
+      (mode: "single" | "parallel" | "chain") =>
+      (results: SingleResult[]): SubagentDetails => ({
+        mode,
+        projectAgentsDir: discovery.projectAgentsDir,
+        results,
+      });
+
+    // --- Fork session file resolution ---
+    // Uses PI_SUBAGENT_FORK_MODE env var set by orchestrator.
+    const resolveForkSessionFile = async (
+      agentName: string,
+      runId: string,
+      step: number | undefined,
+    ): Promise<string | undefined> => {
+      // After fork-name unification (Phase 3), the -fork suffix is the single
+      // source of fork-ness across all modes: every dispatch site (chain,
+      // single, parallel) applies applyForkSuffix in fork mode, and new+fork
+      // creates the -fork variant via duplication. So needsFork is name-based
+      // only — explicit -fork agent names and fork-mode-suffixed names alike
+      // end in -fork here. Base agents (no suffix) run fresh (no fork session).
+      const forkSuffix = getForkAgentSuffix();
+      const needsFork = agentName.endsWith(forkSuffix);
+
+      if (!needsFork) return undefined;
+
+      const sessionManager = ctx.sessionManager;
+      if (!sessionManager) {
+        throw new Error("Fork requested but sessionManager unavailable — cannot create branched session");
+      }
+
+      const parentSessionFile = sessionManager.getSessionFile();
+      const leafId = sessionManager.getLeafId?.();
+      if (!parentSessionFile || !leafId) {
+        throw new Error("Fork requested but session file or leaf ID unavailable — cannot create branched session");
+      }
+
+      const MutableSM = sessionManager.constructor as typeof sessionManager.constructor & {
+        open(filePath: string): { createBranchedSession(leaf: string): string | undefined };
+      };
+      const mutableSession = MutableSM.open(parentSessionFile);
+      const branchedSession = mutableSession.createBranchedSession(leafId);
+      if (!branchedSession) {
+        throw new Error("createBranchedSession returned undefined — cannot create branched session");
+      }
+
+      // Move the branched session to subagent-sessions to avoid polluting the parent session directory.
+      // Use the base name (strip -fork) so a plan-reviewer-fork agent yields plan-reviewer_fork,
+      // not plan-reviewer-fork_fork (cosmetic double suffix). needsFork (the early-return guard
+      // above) already proved agentName ends with the fork suffix, so this slice is always valid.
+      const baseName = agentName.slice(0, -forkSuffix.length);
+      const targetSessionFile = getSubagentSessionFile(ctx.cwd, runId, `${baseName}_fork`, step);
+      fs.mkdirSync(path.dirname(targetSessionFile), { recursive: true });
+      try {
+        fs.copyFileSync(branchedSession, targetSessionFile);
+        fs.unlinkSync(branchedSession);
+      } catch (err) {
+        log.warn(`Failed to move fork session: ${err instanceof Error ? err.message : err}`);
+        return branchedSession;
+      }
+      return targetSessionFile;
+    };
+
+    // --- Resolve subagent settings from hook when env var absent ---
+    // Settings propagation: subagent owns its own settings,
+    // serialized to PI_SETTINGS_SUBAGENT env var by loadSettingsIntoMemory.
+    // No host-provided getSettings hook needed.
+
+    // --- Model resolution ---
+    // The precedence ordering per override mode lives in resolveModelLayered (directly
+    // unit-tested); this closure supplies the live config (re-read per call so session_start
+    // invalidation takes effect), the hook array, the override mode, and the allowed-model
+    // check, then applies the agent frontmatter / parent-model fallback so the result is the
+    // model the subagent actually runs with (reported back to the calling agent).
+    const modelOverrideMode = getSubagentSettings().modelOverride;
+    const availableRefs = availableModelRefs(ctx);
+    const allowedModels = allowedModelsSnapshot ? allowedModelsSnapshot.models : allowedModelsFor(ctx, availableRefs);
+    const checkRequested = (requested: string) => checkRequestedModel(requested, allowedModels, availableRefs);
+    const resolveModelForAgent = (agentName: string, requested: string | undefined): ResolvedSubagentModel => {
+      const modelConfig = _loadSubagentModelConfig(globalSettingsDir, process.cwd());
+      const layered = resolveModelLayered(
+        agentName,
+        requested,
+        modelConfig,
+        _modelResolvers,
+        modelOverrideMode,
+        checkRequested,
+      );
+      const frontmatterModel = findAgentByName(agents, agentName)?.agent.model;
+      return { model: layered.model ?? frontmatterModel ?? parentModel, ignored: layered.ignored };
+    };
+
+    const env: DispatchEnv = {
+      cwd: ctx.cwd,
+      agents,
+      runId,
+      projectAgentsDir: discovery.projectAgentsDir,
+      processes: registry,
+      gate,
+      disabledGlobs,
+      hiddenGlobs,
+      resolveModel: resolveModelForAgent,
+      resolveForkSessionFile: (agentName, step) => resolveForkSessionFile(agentName, runId, step),
+      runOptions: buildRunOptions,
+    };
+    return { env, agents, hiddenGlobs, disabledGlobs, makeDetails };
+  };
+
   const subagentTool: ToolDefinition<typeof SubagentParams, SubagentDetails> = {
     name: "subagent",
     label: "Subagent",
@@ -514,149 +665,7 @@ export default function subagentExtension(pi: ExtensionAPI): void {
     parameters: SubagentParams,
 
     async execute(_toolCallId, params, signal, onUpdate, ctx) {
-      const discovery: AgentDiscoveryResult = _cachedDiscover(ctx.cwd);
-      const agents = discovery.agents;
-
-      // Load merged visibility globs ONCE per dispatch (cache HIT — no disk re-read). Used by
-      // the error-response listings AND threaded into runSingleAgent (disabled = spawn-rejected,
-      // hidden = unknown-agent list excludes them).
-      const { hidden: hiddenGlobs, disabled: disabledGlobs } = loadVisibilityGlobs();
-
-      const runId = randomUUID().slice(0, 8);
-
-      // Capture parent session model for fork fallback
-      const parentModel = ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined;
-
-      /** Build the RunSingleAgentOptions shared by all three dispatch modes. The per-site fields
-       *  (resolved model + provenance, fork session file, context window) vary; the rest (parent
-       *  model, the shared prompt-transformer pipeline, and the config-driven visibility globs
-       *  threaded so disabled agents are spawn-rejected and hidden agents stay out of error
-       *  listings) is common, so it lives here once. */
-      const buildRunOptions = (
-        resolved: ResolvedSubagentModel,
-        forkSessionFile: string | undefined,
-        sessionFile: string,
-      ): RunSingleAgentOptions => ({
-        modelOverride: resolved.model,
-        modelIgnored: resolved.ignored,
-        forkSessionFile,
-        sessionFile,
-        parentModel,
-        contextWindow: resolveContextWindow(resolved.model, ctx.modelRegistry),
-        transformPrompt: async (sp, transformCtx) => {
-          let result = sp;
-          for (const fn of _promptTransformers) result = await fn(result, transformCtx);
-          return result;
-        },
-        disabledAgentGlobs: disabledGlobs,
-        hiddenAgentGlobs: hiddenGlobs,
-      });
-
-      const makeDetails =
-        (mode: "single" | "parallel" | "chain") =>
-        (results: SingleResult[]): SubagentDetails => ({
-          mode,
-          projectAgentsDir: discovery.projectAgentsDir,
-          results,
-        });
-
-      // --- Fork session file resolution ---
-      // Uses PI_SUBAGENT_FORK_MODE env var set by orchestrator.
-      const resolveForkSessionFile = async (
-        agentName: string,
-        runId: string,
-        step: number | undefined,
-      ): Promise<string | undefined> => {
-        // After fork-name unification (Phase 3), the -fork suffix is the single
-        // source of fork-ness across all modes: every dispatch site (chain,
-        // single, parallel) applies applyForkSuffix in fork mode, and new+fork
-        // creates the -fork variant via duplication. So needsFork is name-based
-        // only — explicit -fork agent names and fork-mode-suffixed names alike
-        // end in -fork here. Base agents (no suffix) run fresh (no fork session).
-        const forkSuffix = getForkAgentSuffix();
-        const needsFork = agentName.endsWith(forkSuffix);
-
-        if (!needsFork) return undefined;
-
-        const sessionManager = ctx.sessionManager;
-        if (!sessionManager) {
-          throw new Error("Fork requested but sessionManager unavailable — cannot create branched session");
-        }
-
-        const parentSessionFile = sessionManager.getSessionFile();
-        const leafId = sessionManager.getLeafId?.();
-        if (!parentSessionFile || !leafId) {
-          throw new Error("Fork requested but session file or leaf ID unavailable — cannot create branched session");
-        }
-
-        const MutableSM = sessionManager.constructor as typeof sessionManager.constructor & {
-          open(filePath: string): { createBranchedSession(leaf: string): string | undefined };
-        };
-        const mutableSession = MutableSM.open(parentSessionFile);
-        const branchedSession = mutableSession.createBranchedSession(leafId);
-        if (!branchedSession) {
-          throw new Error("createBranchedSession returned undefined — cannot create branched session");
-        }
-
-        // Move the branched session to subagent-sessions to avoid polluting the parent session directory.
-        // Use the base name (strip -fork) so a plan-reviewer-fork agent yields plan-reviewer_fork,
-        // not plan-reviewer-fork_fork (cosmetic double suffix). needsFork (the early-return guard
-        // above) already proved agentName ends with the fork suffix, so this slice is always valid.
-        const baseName = agentName.slice(0, -forkSuffix.length);
-        const targetSessionFile = getSubagentSessionFile(ctx.cwd, runId, `${baseName}_fork`, step);
-        fs.mkdirSync(path.dirname(targetSessionFile), { recursive: true });
-        try {
-          fs.copyFileSync(branchedSession, targetSessionFile);
-          fs.unlinkSync(branchedSession);
-        } catch (err) {
-          log.warn(`Failed to move fork session: ${err instanceof Error ? err.message : err}`);
-          return branchedSession;
-        }
-        return targetSessionFile;
-      };
-
-      // --- Resolve subagent settings from hook when env var absent ---
-      // Settings propagation: subagent owns its own settings,
-      // serialized to PI_SETTINGS_SUBAGENT env var by loadSettingsIntoMemory.
-      // No host-provided getSettings hook needed.
-
-      // --- Model resolution ---
-      // The precedence ordering per override mode lives in resolveModelLayered (directly
-      // unit-tested); this closure supplies the live config (re-read per call so session_start
-      // invalidation takes effect), the hook array, the override mode, and the allowed-model
-      // check, then applies the agent frontmatter / parent-model fallback so the result is the
-      // model the subagent actually runs with (reported back to the calling agent).
-      const modelOverrideMode = getSubagentSettings().modelOverride;
-      const availableRefs = availableModelRefs(ctx);
-      const allowedModels = allowedModelsSnapshot ? allowedModelsSnapshot.models : allowedModelsFor(ctx, availableRefs);
-      const checkRequested = (requested: string) => checkRequestedModel(requested, allowedModels, availableRefs);
-      const resolveModelForAgent = (agentName: string, requested: string | undefined): ResolvedSubagentModel => {
-        const modelConfig = _loadSubagentModelConfig(globalSettingsDir, process.cwd());
-        const layered = resolveModelLayered(
-          agentName,
-          requested,
-          modelConfig,
-          _modelResolvers,
-          modelOverrideMode,
-          checkRequested,
-        );
-        const frontmatterModel = findAgentByName(agents, agentName)?.agent.model;
-        return { model: layered.model ?? frontmatterModel ?? parentModel, ignored: layered.ignored };
-      };
-
-      const env: DispatchEnv = {
-        cwd: ctx.cwd,
-        agents,
-        runId,
-        projectAgentsDir: discovery.projectAgentsDir,
-        processes: registry,
-        gate,
-        disabledGlobs,
-        hiddenGlobs,
-        resolveModel: resolveModelForAgent,
-        resolveForkSessionFile: (agentName, step) => resolveForkSessionFile(agentName, runId, step),
-        runOptions: buildRunOptions,
-      };
+      const { env, agents, hiddenGlobs, disabledGlobs, makeDetails } = createDispatchContext(ctx);
 
       // Background calls exist only in the root session: a nested subagent's process lives only
       // while its own turn runs, so it could never receive a later report.
@@ -760,6 +769,16 @@ export default function subagentExtension(pi: ExtensionAPI): void {
   // bundled + user + project agents).
   pi.registerTool(subagentTool);
 
+  // Managing subagents (list / steer / stop / continue) is a root-session capability: a nested
+  // subagent's runs are its own children, invisible to the agent above.
+  const controlTool = isRootSession()
+    ? createControlTool({
+        dispatchEnv: (ctx) => createDispatchContext(ctx).env,
+        isBackground: () => getSubagentSettings().backgroundSubagents,
+      })
+    : null;
+  if (controlTool) pi.registerTool(controlTool);
+
   // Follow-up reports of background calls.
   pi.registerMessageRenderer<ReportDetails>(REPORT_MESSAGE_TYPE, (message, { expanded }, theme) =>
     message.details ? renderReportMessage(message.details, expanded, theme as ThemeLike) : undefined,
@@ -777,10 +796,16 @@ export default function subagentExtension(pi: ExtensionAPI): void {
     const background = getSubagentSettings().backgroundSubagents && isRootSession();
     const description = buildDescription(injected, withModel ? models : NO_SELECTABLE_MODELS, background);
     const parameters = subagentParamsFor(withModel);
-    if (description === subagentTool.description && parameters === subagentTool.parameters) return;
-    subagentTool.description = description;
-    subagentTool.parameters = parameters;
-    pi.registerTool(subagentTool);
+    if (description !== subagentTool.description || parameters !== subagentTool.parameters) {
+      subagentTool.description = description;
+      subagentTool.parameters = parameters;
+      pi.registerTool(subagentTool);
+    }
+    const controlParameters = controlParamsFor(withModel);
+    if (controlTool && controlParameters !== controlTool.parameters) {
+      controlTool.parameters = controlParameters;
+      pi.registerTool(controlTool);
+    }
   };
 
   // Build the API object with add* methods

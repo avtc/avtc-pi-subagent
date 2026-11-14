@@ -11,7 +11,16 @@ import type { ExecutionMode } from "../src/types.js";
 const NOT_IGNORED = undefined;
 
 function call(mode: ExecutionMode, runIds: string[]): SubagentCall {
-  return { id: "c1", mode, runIds, background: true, state: "finished", delivered: false, finished: undefined };
+  return {
+    id: "c1",
+    mode,
+    runIds,
+    background: true,
+    state: "finished",
+    delivered: false,
+    finished: undefined,
+    snapshots: new Map(),
+  };
 }
 
 function run(
@@ -34,6 +43,7 @@ function run(
     model: fields.model,
     modelIgnored: undefined,
     status,
+    stopRequested: false,
     started: fields.started ?? status !== "skipped",
     background: true,
     result: status === "skipped" ? undefined : result,

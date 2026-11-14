@@ -5,11 +5,11 @@ import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { _resetAllTestHooks } from "../src/extension.js";
 import {
-  _getCall,
-  _getRun,
   _resetRunRegistry,
   createCall,
   createRun,
+  getCall,
+  getRun,
   sharedGate,
   sharedProcessRegistry,
 } from "../src/run-registry.js";
@@ -57,7 +57,7 @@ describe("run registry", () => {
   it("reset clears records and restarts the counters", () => {
     createRun(createCall("single", FOREGROUND), NEW_RUN);
     _resetRunRegistry();
-    expect(_getRun("s1")).toBeUndefined();
+    expect(getRun("s1")).toBeUndefined();
     expect(createCall("single", FOREGROUND).id).toBe("c1");
   });
 
@@ -91,7 +91,7 @@ describe("dispatch records every run in the registry", () => {
   it("single: one call, one run with model + the session file the child is started with", async () => {
     const pending = tool.execute("id", { agent: "worker", task: "do it" }, NO_SIGNAL, NO_UPDATES, h.ctx);
     await waitForProcs(h.procs, 1);
-    const run = _getRun("s1");
+    const run = getRun("s1");
     expect(run?.status).toBe("running");
     expect(run?.model).toBe("front/matter");
     expect(run?.sessionFile).toBe(sessionArg(0));
@@ -100,7 +100,7 @@ describe("dispatch records every run in the registry", () => {
     expect(run?.status).toBe("completed");
     expect(run?.result?.finalAnswer).toBe("done");
     expect(run?.handle).toBeUndefined();
-    expect(_getCall("c1")).toMatchObject({ mode: "single", runIds: ["s1"], state: "finished", background: false });
+    expect(getCall("c1")).toMatchObject({ mode: "single", runIds: ["s1"], state: "finished", background: false });
   });
 
   it("the foreground result is the call report: id, actual model + ignored request, session, final answer", async () => {
@@ -141,9 +141,9 @@ describe("dispatch records every run in the registry", () => {
     finishChild(h.procs[0], "ok", EXIT_CODE_SUCCESS);
     finishChild(h.procs[1], "bad", 1);
     await pending;
-    expect(_getCall("c1")?.runIds).toEqual(["s1", "s2"]);
-    expect(_getRun("s1")?.status).toBe("completed");
-    expect(_getRun("s2")?.status).toBe("failed");
+    expect(getCall("c1")?.runIds).toEqual(["s1", "s2"]);
+    expect(getRun("s1")?.status).toBe("completed");
+    expect(getRun("s2")?.status).toBe("failed");
   });
 
   it("chain: steps after a failure are marked skipped; started steps carry the substituted task", async () => {
@@ -154,13 +154,13 @@ describe("dispatch records every run in the registry", () => {
     ];
     const pending = tool.execute("id", { chain }, NO_SIGNAL, NO_UPDATES, h.ctx);
     await waitForProcs(h.procs, 1);
-    expect(_getCall("c1")?.runIds).toEqual(["s1", "s2", "s3"]); // all steps known at dispatch
+    expect(getCall("c1")?.runIds).toEqual(["s1", "s2", "s3"]); // all steps known at dispatch
     finishChild(h.procs[0], "out1", EXIT_CODE_SUCCESS);
     await waitForProcs(h.procs, 2);
     finishChild(h.procs[1], "", 1);
     await pending;
-    expect(_getRun("s2")?.task).toBe("second after out1");
-    expect(_getRun("s2")?.status).toBe("failed");
-    expect(_getRun("s3")?.status).toBe("skipped");
+    expect(getRun("s2")?.task).toBe("second after out1");
+    expect(getRun("s2")?.status).toBe("failed");
+    expect(getRun("s3")?.status).toBe("skipped");
   });
 });

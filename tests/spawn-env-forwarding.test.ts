@@ -26,7 +26,7 @@ function registerTool(): { tool: ToolDefinition; ctx: ExtensionCommandContext & 
   let tool: ToolDefinition | undefined;
   subagentExtension({
     registerTool: (t: ToolDefinition) => {
-      tool = t;
+      if (t.name === "subagent") tool = t;
     },
     on: vi.fn(),
     events: { on: vi.fn() },

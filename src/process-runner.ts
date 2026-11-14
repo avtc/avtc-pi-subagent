@@ -255,8 +255,8 @@ export interface RunSingleAgentOptions {
   message?: string;
   /** Receives the run's control handle before the run is admitted. */
   onHandle?: (handle: RunHandle) => void;
-  /** Called once the child process has started. */
-  onStart?: () => void;
+  /** Called once the child process has started, with the live result the run keeps updating. */
+  onStart?: (result: SingleResult) => void;
   /** Receives every parsed child stream event (activity events, not RPC acks). */
   onEvent?: (event: SubagentStreamEvent) => void;
   /** Parent session model (for fork fallback). */
@@ -735,7 +735,7 @@ export async function runSingleAgent(
           }
         },
       };
-      onStart?.();
+      onStart?.(currentResult);
       if (stopRequested) liveControl.stop(); // a stop raced the spawn
 
       const resolveOnce = (code: number) => {

@@ -44,7 +44,7 @@ function makeMockPi(): { api: ExtensionAPI; emitter: EventEmitter; registrations
     }) as ExtensionAPI["on"],
     events: { on: vi.fn(), emit: vi.fn() } as unknown as ExtensionAPI["events"],
     registerTool: (tool: ToolDefinition) => {
-      registrations.push(tool);
+      if (tool.name === "subagent") registrations.push(tool);
     },
     registerCommand: vi.fn(),
     registerMessageRenderer: vi.fn(),

@@ -73,7 +73,7 @@ describe("tool description refreshed in session_start includes integration agent
         emit: ((channel: string, data: unknown) => events.emit(channel, data)) as ExtensionAPI["events"]["emit"],
       },
       registerTool: (tool: ToolDefinition) => {
-        registrations.push(tool);
+        if (tool.name === "subagent") registrations.push(tool);
       },
       registerCommand: vi.fn(),
       registerMessageRenderer: vi.fn(),
@@ -183,7 +183,7 @@ describe("selectable models + schema variant are frozen between refresh points",
         emit: ((channel: string, data: unknown) => events.emit(channel, data)) as ExtensionAPI["events"]["emit"],
       },
       registerTool: (tool: ToolDefinition) => {
-        registrations.push(tool);
+        if (tool.name === "subagent") registrations.push(tool);
       },
       registerCommand: vi.fn(),
       registerMessageRenderer: vi.fn(),

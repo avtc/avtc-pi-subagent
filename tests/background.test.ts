@@ -6,7 +6,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { _resetAllTestHooks } from "../src/extension.js";
 import type { ReportDetails } from "../src/report.js";
 import { renderBackgroundStart, renderReportMessage } from "../src/report-render.js";
-import { _getCall, _getRun } from "../src/run-registry.js";
+import { getCall, getRun } from "../src/run-registry.js";
 import type { SubagentDetails } from "../src/types.js";
 import {
   collectText,
@@ -50,7 +50,7 @@ describe("background subagent calls (root session)", () => {
 
   afterEach(() => _resetAllTestHooks());
 
-  const sessionOf = (runId: string) => _getRun(runId)?.sessionFile;
+  const sessionOf = (runId: string) => getRun(runId)?.sessionFile;
 
   it("returns immediately with ids, models and session files; the report follows when the run ends", async () => {
     startSession();
@@ -86,7 +86,7 @@ describe("background subagent calls (root session)", () => {
       status: "completed",
       finalAnswer: "the answer",
     });
-    expect(_getCall("c1")).toMatchObject({ background: true, delivered: true, state: "finished" });
+    expect(getCall("c1")).toMatchObject({ background: true, delivered: true, state: "finished" });
   });
 
   it("parallel: one report, only after every run finished", async () => {
@@ -138,10 +138,10 @@ describe("background subagent calls (root session)", () => {
     esc.abort();
     await settle();
     expect(h.procs[0].kill).not.toHaveBeenCalled();
-    expect(_getRun("s1")?.status).toBe("running");
+    expect(getRun("s1")?.status).toBe("running");
     finishChild(h.procs[0], "done", EXIT_CODE_SUCCESS);
     await settle();
-    expect(_getRun("s1")?.status).toBe("completed");
+    expect(getRun("s1")?.status).toBe("completed");
   });
 
   it("rejects the whole call up front when an agent is unknown — nothing starts", async () => {
@@ -155,7 +155,7 @@ describe("background subagent calls (root session)", () => {
     expect(textOf(result)).toMatch(/^Call rejected, nothing started: Unknown agent: "ghost"\./);
     await settle();
     expect(h.spawnMock).not.toHaveBeenCalled();
-    expect(_getCall("c1")).toBeUndefined();
+    expect(getCall("c1")).toBeUndefined();
   });
 
   it("rejects a call whose cwd does not exist", async () => {
@@ -185,7 +185,7 @@ describe("background subagent calls (root session)", () => {
       finishChild(h.procs[0], "inline", EXIT_CODE_SUCCESS);
       const result = await pending;
       expect(textOf(result)).toContain("Subagent call c1 finished: 1/1 completed.");
-      expect(_getCall("c1")?.background).toBe(false);
+      expect(getCall("c1")?.background).toBe(false);
     } finally {
       delete process.env.PI_SUBAGENT_CHILD_AGENT;
     }

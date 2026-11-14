@@ -31,7 +31,15 @@ import {
 } from "./process-runner.js";
 import { createPlaceholderResult } from "./progress-tracking.js";
 import { buildCallReport, buildReportDetails } from "./report.js";
-import { createCall, createRun, deliverReport, runsOf, type SubagentCall, type SubagentRun } from "./run-registry.js";
+import {
+  createCall,
+  createRun,
+  deliverReport,
+  moveRunToCall,
+  runsOf,
+  type SubagentCall,
+  type SubagentRun,
+} from "./run-registry.js";
 import { appendTranscriptEvent } from "./transcript.js";
 import type { ExecutionMode, SingleResult, SubagentDetails } from "./types.js";
 import { isResultError } from "./types.js";
@@ -252,14 +260,27 @@ async function runOne(
 ): Promise<SingleResult> {
   const { run } = planned;
   run.task = task;
+  if (run.stopRequested) {
+    // Stopped before it started (e.g. a later chain step): never spawn it.
+    const stopped = createPlaceholderResult({
+      agent: run.agent,
+      task,
+      exitCode: 1,
+      progressOverrides: { status: "stopped" },
+    });
+    run.result = stopped;
+    run.status = "stopped";
+    return stopped;
+  }
   const options: RunSingleAgentOptions = {
     ...planned.options,
     onHandle: (handle) => {
       run.handle = handle;
     },
-    onStart: () => {
+    onStart: (live) => {
       run.status = "running";
       run.started = true;
+      run.result = live;
     },
     onEvent: (event) => appendTranscriptEvent(run.transcript, event),
   };
@@ -323,6 +344,39 @@ export async function runCall(
 /** Statuses after which a run no longer changes. */
 const TERMINAL: ReadonlySet<string> = new Set(["completed", "failed", "stopped", "skipped"]);
 
+/** Whether a run no longer changes (finished, failed, stopped, or skipped). */
+export function isTerminal(run: SubagentRun): boolean {
+  return TERMINAL.has(run.status);
+}
+
+/** No fork session to branch: a continued fork run reuses its own session file. */
+const NO_FORK_SESSION: string | undefined = undefined;
+
+/**
+ * Plan the continuation of a finished / stopped run: a new single-run call that resumes the run's
+ * session with `message`. The run keeps its id, agent, cwd, session file and fork-ness; its model
+ * is the requested one when it is usable (checked like a dispatch), otherwise the model it last ran.
+ */
+export function planContinue(
+  run: SubagentRun,
+  message: string,
+  requested: string | undefined,
+  env: DispatchEnv,
+  background: boolean,
+): CallPlan {
+  // Without a usable request the run keeps the model it last ran (re-resolving could rotate it).
+  const previous = run.result?.model ?? run.model;
+  let resolved: ResolvedSubagentModel = { model: previous, ignored: undefined };
+  if (requested) {
+    const fromRequest = env.resolveModel(run.agent, requested);
+    resolved = fromRequest.ignored ? { model: previous, ignored: fromRequest.ignored } : fromRequest;
+  }
+  const call = createCall("single", background);
+  moveRunToCall(run, call, resolved.model, resolved.ignored);
+  const options = { ...env.runOptions(resolved, NO_FORK_SESSION, run.sessionFile), isFork: run.isFork, message };
+  return { call, runs: [{ run, step: NO_STEP, options }] };
+}
+
 /** Deliver a finished call's report unless it was already delivered (e.g. inline in a stop result)
  *  or abandoned (its session went away). */
 function deliverCallReport(call: SubagentCall): void {
@@ -341,7 +395,7 @@ export function startBackgroundCall(plan: CallPlan, env: DispatchEnv): void {
       (err: unknown) => {
         moduleLog.error(`Background subagent call ${plan.call.id} failed unexpectedly`, err);
         for (const planned of plan.runs) {
-          if (!TERMINAL.has(planned.run.status)) planned.run.status = "failed";
+          if (!isTerminal(planned.run)) planned.run.status = "failed";
         }
       },
     )

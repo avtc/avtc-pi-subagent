@@ -196,7 +196,7 @@ export function registerSubagentExtension(opts: RegisterExtensionOptions): {
       emit: ((channel: string, data: unknown) => events.emit(channel, data)) as ExtensionAPI["events"]["emit"],
     },
     registerTool: (tool: ToolDefinition) => {
-      registrations.push(tool);
+      if (tool.name === "subagent") registrations.push(tool);
     },
     registerCommand: vi.fn(),
     registerMessageRenderer: vi.fn(),
@@ -277,10 +277,7 @@ export function createDispatchHarness(agents: HarnessAgent[], withStdin: boolean
     registerMessageRenderer: vi.fn(),
   };
   const { emitter } = registerSubagentExtension({
-    registrations: {
-      push: (tool: ToolDefinition) => tools.set(tool.name, tool),
-    } as unknown as ToolDefinition[],
-    extra: pi,
+    extra: { ...pi, registerTool: (tool: ToolDefinition) => tools.set(tool.name, tool) },
   });
   const ctx = { cwd: process.cwd(), hasUI: false } as unknown as ToolExecuteContext;
   return { tools, procs, spawnMock, ctx, emitter, pi };

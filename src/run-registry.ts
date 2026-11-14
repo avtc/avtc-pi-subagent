@@ -41,13 +41,15 @@ export interface SubagentRun {
   /** The child's session file (known before the child starts). */
   readonly sessionFile: string;
   readonly isFork: boolean;
-  /** The model the run starts with. */
-  readonly model: string | undefined;
-  readonly modelIgnored: IgnoredModelRequest | undefined;
+  /** The model the run (or its latest continuation) starts with. */
+  model: string | undefined;
+  modelIgnored: IgnoredModelRequest | undefined;
   status: RunStatus;
+  /** Stop requested before the run started (e.g. a later chain step); it never starts. */
+  stopRequested: boolean;
   /** Whether the child process was started (a session file exists). */
   started: boolean;
-  readonly background: boolean;
+  background: boolean;
   /** Live result snapshot (progress, usage, output) — set once the run starts. */
   result: SingleResult | undefined;
   /** Control handle while the run is queued or running. */
@@ -67,6 +69,8 @@ export interface SubagentCall {
   delivered: boolean;
   /** Settles when every run of a background call is terminal. */
   finished: Promise<void> | undefined;
+  /** Final state of runs that a later call continued (so this call's report stays its own). */
+  snapshots: Map<string, SubagentRun>;
 }
 
 /** A finished background call's report, as delivered to the session. */
@@ -170,6 +174,7 @@ export function createCall(mode: ExecutionMode, background: boolean): SubagentCa
     state: "active",
     delivered: false,
     finished: undefined,
+    snapshots: new Map(),
   };
   s.calls.set(call.id, call);
   return call;
@@ -184,6 +189,7 @@ export function createRun(call: SubagentCall, init: NewRun): SubagentRun {
     callId: call.id,
     ...init,
     status: "queued",
+    stopRequested: false,
     started: false,
     background: call.background,
     result: undefined,
@@ -195,10 +201,47 @@ export function createRun(call: SubagentCall, init: NewRun): SubagentRun {
   return run;
 }
 
-/** The runs of `call`, in dispatch order. */
+/** The runs of `call`, in dispatch order (as they ended within this call, for continued runs). */
 export function runsOf(call: SubagentCall): SubagentRun[] {
   const runs = state().runs;
-  return call.runIds.map((id) => runs.get(id)).filter((r): r is SubagentRun => r !== undefined);
+  return call.runIds
+    .map((id) => call.snapshots.get(id) ?? runs.get(id))
+    .filter((r): r is SubagentRun => r !== undefined);
+}
+
+/** A run by id. */
+export function getRun(id: string): SubagentRun | undefined {
+  return state().runs.get(id);
+}
+
+/** A call by id. */
+export function getCall(id: string): SubagentCall | undefined {
+  return state().calls.get(id);
+}
+
+/** Every run of this session, oldest first. */
+export function listRuns(): SubagentRun[] {
+  return [...state().runs.values()];
+}
+
+/** Move a finished / stopped run into `call` to continue its session: the previous call keeps a
+ *  snapshot of how the run ended there, and the run restarts as `queued` with `model`. */
+export function moveRunToCall(
+  run: SubagentRun,
+  call: SubagentCall,
+  model: string | undefined,
+  modelIgnored: IgnoredModelRequest | undefined,
+): void {
+  const previous = state().calls.get(run.callId);
+  if (previous) previous.snapshots.set(run.id, { ...run });
+  run.callId = call.id;
+  run.status = "queued";
+  run.stopRequested = false;
+  run.background = call.background;
+  run.result = undefined;
+  run.model = model;
+  run.modelIgnored = modelIgnored;
+  call.runIds.push(run.id);
 }
 
 /** Deliver a report through the bound sink, or queue it until a sink is bound. A sink that throws
@@ -232,14 +275,4 @@ export function unbindReportSink(): void {
  *  process registry (the exit hook installed by a previous state stays harmless). */
 export function _resetRunRegistry(): void {
   (globalThis as GlobalWithRegistry)[REGISTRY_KEY] = createState();
-}
-
-/** @internal Test-only: read a run by id. */
-export function _getRun(id: string): SubagentRun | undefined {
-  return state().runs.get(id);
-}
-
-/** @internal Test-only: read a call by id. */
-export function _getCall(id: string): SubagentCall | undefined {
-  return state().calls.get(id);
 }

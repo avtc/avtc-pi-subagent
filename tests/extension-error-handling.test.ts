@@ -34,7 +34,7 @@ function registerTool(): {
   let tool: { execute: (id: string, params: unknown, ...rest: unknown[]) => Promise<unknown> } | undefined;
   subagentExtension({
     registerTool: (t: unknown) => {
-      tool = t as typeof tool;
+      if ((t as { name: string }).name === "subagent") tool = t as typeof tool;
     },
     on: vi.fn(),
     events: { on: vi.fn() },

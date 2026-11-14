@@ -8,7 +8,7 @@ import { ConcurrencyGate } from "../src/concurrency.js";
 import { _resetAllTestHooks, _setSpawn } from "../src/extension.js";
 import { ProcessRegistry } from "../src/lifecycle.js";
 import { NO_STEP, type RunSingleAgentOptions, runSingleAgent } from "../src/process-runner.js";
-import { _getRun } from "../src/run-registry.js";
+import { getRun } from "../src/run-registry.js";
 import {
   assistantEnd,
   createDispatchHarness,
@@ -119,7 +119,7 @@ describe("run control (steer / follow-up / stop) and final answer", () => {
     const proc = h.procs[0];
     emitChildEvents(proc, [{ type: "agent_start" }]);
 
-    const handle = _getRun("s1")?.handle;
+    const handle = getRun("s1")?.handle;
     expect(handle?.steer("change course")).toBe(true);
     const steer = stdinCommands(proc).find((c) => c.streamingBehavior === "steer");
     expect(steer).toMatchObject({ type: "prompt", message: "change course" });
@@ -143,7 +143,7 @@ describe("run control (steer / follow-up / stop) and final answer", () => {
     setup("rpc", WITH_STDIN);
     const pending = tool.execute("id", { agent: "worker", task: "t" }, NO_SIGNAL, NO_UPDATES, h.ctx);
     await spawned(1);
-    expect(_getRun("s1")?.handle?.followUp("and then this")).toBe(true);
+    expect(getRun("s1")?.handle?.followUp("and then this")).toBe(true);
     expect(
       stdinCommands(h.procs[0]).some((c) => c.streamingBehavior === "followUp" && c.message === "and then this"),
     ).toBe(true);
@@ -157,7 +157,7 @@ describe("run control (steer / follow-up / stop) and final answer", () => {
     await spawned(1);
     const proc = h.procs[0];
     emitChildEvents(proc, [{ type: "agent_start" }]);
-    _getRun("s1")?.handle?.stop();
+    getRun("s1")?.handle?.stop();
     expect(stdinCommands(proc).some((c) => c.type === "abort")).toBe(true);
     expect(stdinOf(proc).end).toHaveBeenCalled();
 
@@ -167,8 +167,8 @@ describe("run control (steer / follow-up / stop) and final answer", () => {
     ]);
     proc.emit("close", EXIT_CODE_SUCCESS);
     await pending;
-    expect(_getRun("s1")?.status).toBe("stopped");
-    expect(_getRun("s1")?.result?.progress.status).toBe("stopped");
+    expect(getRun("s1")?.status).toBe("stopped");
+    expect(getRun("s1")?.result?.progress.status).toBe("stopped");
     expect(proc.kill).not.toHaveBeenCalled();
   });
 
@@ -177,7 +177,7 @@ describe("run control (steer / follow-up / stop) and final answer", () => {
     const pending = tool.execute("id", { agent: "worker", task: "t" }, NO_SIGNAL, NO_UPDATES, h.ctx);
     await spawned(1);
     const proc = h.procs[0];
-    _getRun("s1")?.handle?.stop();
+    getRun("s1")?.handle?.stop();
     await vi.advanceTimersByTimeAsync(10_100);
     expect(proc.kill).toHaveBeenCalledWith("SIGTERM");
     proc.emit("close", EXIT_CODE_SUCCESS);
@@ -188,14 +188,14 @@ describe("run control (steer / follow-up / stop) and final answer", () => {
     setup("json", NO_STDIN);
     const pending = tool.execute("id", { agent: "worker", task: "t" }, NO_SIGNAL, NO_UPDATES, h.ctx);
     await spawned(1);
-    const handle = _getRun("s1")?.handle;
+    const handle = getRun("s1")?.handle;
     expect(handle?.spawnMode).toBe("json");
     expect(handle?.steer("x")).toBe(false);
     handle?.stop();
     expect(h.procs[0].kill).toHaveBeenCalledWith("SIGTERM");
     h.procs[0].emit("close", 143);
     await pending;
-    expect(_getRun("s1")?.status).toBe("stopped");
+    expect(getRun("s1")?.status).toBe("stopped");
   });
 
   it("stopping a queued run cancels it without spawning", async () => {
@@ -210,17 +210,17 @@ describe("run control (steer / follow-up / stop) and final answer", () => {
     await spawned(1);
     await vi.advanceTimersByTimeAsync(5);
     expect(h.procs).toHaveLength(1);
-    expect(_getRun("s2")?.status).toBe("queued");
+    expect(getRun("s2")?.status).toBe("queued");
 
-    _getRun("s2")?.handle?.stop();
+    getRun("s2")?.handle?.stop();
     await vi.advanceTimersByTimeAsync(5);
-    expect(_getRun("s2")?.status).toBe("stopped");
+    expect(getRun("s2")?.status).toBe("stopped");
 
     emitChildEvents(h.procs[0], [assistantEnd("a done")]);
     h.procs[0].emit("close", EXIT_CODE_SUCCESS);
     await pending;
     expect(h.procs).toHaveLength(1); // the queued run never spawned
-    expect(_getRun("s1")?.status).toBe("completed");
+    expect(getRun("s1")?.status).toBe("completed");
   });
 
   it("the final answer ignores streamed text of an unfinished next message", async () => {
@@ -233,7 +233,7 @@ describe("run control (steer / follow-up / stop) and final answer", () => {
     ]);
     h.procs[0].emit("close", EXIT_CODE_SUCCESS);
     await pending;
-    const result = _getRun("s1")?.result;
+    const result = getRun("s1")?.result;
     expect(result?.finalAnswer).toBe("complete message");
     expect(result?.output).toBe("complete message partial");
   });
@@ -256,9 +256,9 @@ describe("run control (steer / follow-up / stop) and final answer", () => {
     ]);
     h.procs[0].emit("close", EXIT_CODE_SUCCESS);
     await pending;
-    const kinds = _getRun("s1")?.transcript.items.map((i) => i.kind);
+    const kinds = getRun("s1")?.transcript.items.map((i) => i.kind);
     expect(kinds).toEqual(["user", "tool", "assistant"]);
-    const tool1 = _getRun("s1")?.transcript.items[1];
+    const tool1 = getRun("s1")?.transcript.items[1];
     expect(tool1).toMatchObject({ kind: "tool", toolName: "read", done: true, isError: false });
   });
 });

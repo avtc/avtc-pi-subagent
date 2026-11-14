@@ -1,0 +1,339 @@
+// SPDX-License-Identifier: MIT
+// SPDX-FileCopyrightText: 2026 avtc <tarasenkov@gmail.com>
+
+import type { ChildProcess } from "node:child_process";
+import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
+import { afterEach, beforeEach, describe, expect, it, type vi } from "vitest";
+import { _resetAllTestHooks } from "../src/extension.js";
+import { getCall, getRun } from "../src/run-registry.js";
+import type { SubagentSettings } from "../src/schema.js";
+import {
+  assistantEnd,
+  createDispatchHarness,
+  type DispatchHarness,
+  EXIT_CODE_SUCCESS,
+  emitChildEvents,
+  finishChild,
+  injectEmptyModelConfig,
+  setTestSettings,
+  waitForProcs,
+} from "./test-helpers.js";
+
+const WITH_STDIN = true;
+const NO_STDIN = false;
+const NO_SIGNAL: AbortSignal | undefined = undefined;
+const NO_UPDATES: Parameters<ToolDefinition["execute"]>[3] = undefined;
+
+type ToolResult = Awaited<ReturnType<ToolDefinition["execute"]>>;
+const textOf = (result: ToolResult) => (result.content[0] as { text: string }).text;
+
+const settle = async () => {
+  for (let i = 0; i < 20; i++) await new Promise((r) => setTimeout(r, 1));
+};
+
+type MockStdin = { write: ReturnType<typeof vi.fn>; end: ReturnType<typeof vi.fn> };
+const stdinCommands = (proc: ChildProcess) =>
+  (proc.stdin as unknown as MockStdin).write.mock.calls.map((c) => JSON.parse(String(c[0])) as Record<string, unknown>);
+
+describe("subagent_control", () => {
+  let h: DispatchHarness;
+  let subagent: ToolDefinition;
+  let control: ToolDefinition;
+
+  const setup = (settings: Partial<SubagentSettings>, withStdin: boolean) => {
+    setTestSettings({ backgroundSubagents: true, spawnMode: "json", ...settings });
+    h = createDispatchHarness([{ name: "worker", model: "zai/glm-5" }, { name: "reviewer" }], withStdin);
+    subagent = h.tools.get("subagent") as ToolDefinition;
+    control = h.tools.get("subagent_control") as ToolDefinition;
+    h.emitter.emit("session_start", { type: "session_start", reason: "startup" }, h.ctx);
+  };
+
+  const ctl = (params: Record<string, unknown>) => control.execute("ctl", params, NO_SIGNAL, NO_UPDATES, h.ctx);
+  const dispatch = (params: Record<string, unknown>) => subagent.execute("sub", params, NO_SIGNAL, NO_UPDATES, h.ctx);
+  const reports = () => h.pi.sendMessage.mock.calls.map((c) => c[0].content[0].text as string);
+
+  beforeEach(() => {
+    _resetAllTestHooks();
+    injectEmptyModelConfig();
+  });
+
+  afterEach(() => _resetAllTestHooks());
+
+  describe("list", () => {
+    it("reports an empty session", async () => {
+      setup({}, NO_STDIN);
+      expect(textOf(await ctl({ action: "list" }))).toBe("No subagents in this session.");
+    });
+
+    it("lists every run with status, model, call, and session file", async () => {
+      setup({}, NO_STDIN);
+      await dispatch({ agent: "worker", task: "a" });
+      await waitForProcs(h.procs, 1);
+      const text = textOf(await ctl({ action: "list" }));
+      const session = getRun("s1")?.sessionFile;
+      expect(text).toMatch(
+        /^Subagents in this session:\n- s1 worker · running · zai\/glm-5 · \d\d:\d\d:\d\d · call c1 · session: /,
+      );
+      expect(text.endsWith(`session: ${session}`)).toBe(true);
+    });
+  });
+
+  describe("argument errors", () => {
+    it("missing id / message, unknown id, call id", async () => {
+      setup({}, NO_STDIN);
+      await dispatch({ agent: "worker", task: "a" });
+      expect(textOf(await ctl({ action: "steer" }))).toBe("Missing id for action steer.");
+      expect(textOf(await ctl({ action: "continue", id: "s1" }))).toBe("Missing message for action continue.");
+      expect(textOf(await ctl({ action: "steer", id: "s9", message: "x" }))).toBe(
+        "Unknown id: s9. Use action list to see subagent and call ids.",
+      );
+      expect(textOf(await ctl({ action: "steer", id: "c1", message: "x" }))).toBe(
+        "c1 is a call id; steer and continue need a subagent id.",
+      );
+      expect((await ctl({ action: "stop", id: "s9" })).isError).toBe(true);
+    });
+  });
+
+  describe("steer", () => {
+    it("RPC: delivers the message to the running child", async () => {
+      setup({ spawnMode: "rpc" }, WITH_STDIN);
+      await dispatch({ agent: "worker", task: "a" });
+      await waitForProcs(h.procs, 1);
+      expect(textOf(await ctl({ action: "steer", id: "s1", message: "focus on tests" }))).toBe(
+        "Message sent to s1; it applies at the subagent's next turn boundary.",
+      );
+      expect(
+        stdinCommands(h.procs[0]).some((c) => c.streamingBehavior === "steer" && c.message === "focus on tests"),
+      ).toBe(true);
+    });
+
+    it("JSON: explains that steering needs RPC", async () => {
+      setup({}, NO_STDIN);
+      await dispatch({ agent: "worker", task: "a" });
+      await waitForProcs(h.procs, 1);
+      expect(textOf(await ctl({ action: "steer", id: "s1", message: "x" }))).toBe(
+        "Steering needs RPC spawn mode; subagent s1 runs in JSON mode.",
+      );
+    });
+
+    it("a finished run is not running", async () => {
+      setup({}, NO_STDIN);
+      await dispatch({ agent: "worker", task: "a" });
+      await waitForProcs(h.procs, 1);
+      finishChild(h.procs[0], "done", EXIT_CODE_SUCCESS);
+      await settle();
+      expect(textOf(await ctl({ action: "steer", id: "s1", message: "x" }))).toBe(
+        "Subagent s1 is not running (status: completed).",
+      );
+    });
+  });
+
+  describe("stop", () => {
+    it("stopping one of several runs: the call's report still arrives later as a follow-up", async () => {
+      setup({}, NO_STDIN);
+      await dispatch({
+        tasks: [
+          { agent: "worker", task: "a" },
+          { agent: "reviewer", task: "b" },
+        ],
+      });
+      await waitForProcs(h.procs, 2);
+      const pending = ctl({ action: "stop", id: "s1" });
+      h.procs[0].emit("close", 143);
+      expect(textOf(await pending)).toBe("Stopped s1. The report for call c1 arrives when its other subagents finish.");
+      finishChild(h.procs[1], "b done", EXIT_CODE_SUCCESS);
+      await settle();
+      expect(reports()).toHaveLength(1);
+      expect(reports()[0]).toContain("=== s1 worker · stopped ===");
+      expect(reports()[0]).toContain("finished: 1/2 completed.");
+    });
+
+    it("stopping the last active run returns the report inline (no follow-up)", async () => {
+      setup({}, NO_STDIN);
+      await dispatch({
+        tasks: [
+          { agent: "worker", task: "a" },
+          { agent: "reviewer", task: "b" },
+        ],
+      });
+      await waitForProcs(h.procs, 2);
+      finishChild(h.procs[0], "a done", EXIT_CODE_SUCCESS);
+      await settle();
+      const pending = ctl({ action: "stop", id: "s2" });
+      h.procs[1].emit("close", 143);
+      const text = textOf(await pending);
+      expect(text.startsWith("Stopped s2.\n\nSubagent call c1 finished: 1/2 completed.")).toBe(true);
+      expect(text).toContain("=== s2 reviewer · stopped ===");
+      await settle();
+      expect(reports()).toHaveLength(0);
+    });
+
+    it("stopping a call stops all its active runs and returns the report inline", async () => {
+      setup({}, NO_STDIN);
+      await dispatch({
+        tasks: [
+          { agent: "worker", task: "a" },
+          { agent: "reviewer", task: "b" },
+        ],
+      });
+      await waitForProcs(h.procs, 2);
+      const pending = ctl({ action: "stop", id: "c1" });
+      for (const proc of h.procs) proc.emit("close", 143);
+      const text = textOf(await pending);
+      expect(text.startsWith("Stopped call c1 (2 subagents).\n\nSubagent call c1 finished: 0/2 completed.")).toBe(true);
+      expect(h.procs[0].kill).toHaveBeenCalled();
+      expect(h.procs[1].kill).toHaveBeenCalled();
+      await settle();
+      expect(reports()).toHaveLength(0);
+    });
+
+    it("stopping a chain step ends the chain (later steps skipped) with the report inline", async () => {
+      setup({}, NO_STDIN);
+      await dispatch({
+        chain: [
+          { agent: "worker", task: "a" },
+          { agent: "reviewer", task: "b {previous}" },
+        ],
+      });
+      await waitForProcs(h.procs, 1);
+      const pending = ctl({ action: "stop", id: "s1" });
+      h.procs[0].emit("close", 143);
+      const text = textOf(await pending);
+      expect(text).toContain("finished: chain stopped at step 1/2.");
+      expect(text).toContain("=== s2 reviewer · skipped ===");
+      expect(h.procs).toHaveLength(1);
+    });
+
+    it("a finished run cannot be stopped", async () => {
+      setup({}, NO_STDIN);
+      await dispatch({ agent: "worker", task: "a" });
+      await waitForProcs(h.procs, 1);
+      finishChild(h.procs[0], "done", EXIT_CODE_SUCCESS);
+      await settle();
+      expect(textOf(await ctl({ action: "stop", id: "s1" }))).toBe("Subagent s1 is not running (status: completed).");
+    });
+  });
+
+  describe("continue", () => {
+    it("running RPC run: queues the message as a follow-up of the current call", async () => {
+      setup({ spawnMode: "rpc" }, WITH_STDIN);
+      await dispatch({ agent: "worker", task: "a" });
+      await waitForProcs(h.procs, 1);
+      expect(textOf(await ctl({ action: "continue", id: "s1", message: "also docs" }))).toBe(
+        "Message queued for s1; it is handled after the current turn, and the answer arrives in the report for call c1.",
+      );
+      expect(
+        stdinCommands(h.procs[0]).some((c) => c.streamingBehavior === "followUp" && c.message === "also docs"),
+      ).toBe(true);
+    });
+
+    it("running JSON run: asks to wait for the report", async () => {
+      setup({}, NO_STDIN);
+      await dispatch({ agent: "worker", task: "a" });
+      await waitForProcs(h.procs, 1);
+      expect(textOf(await ctl({ action: "continue", id: "s1", message: "x" }))).toBe(
+        "Subagent s1 is still running in JSON mode and cannot receive messages; wait for its report.",
+      );
+    });
+
+    it("finished run (background): resumes its session in a new call with its own report", async () => {
+      setup({}, NO_STDIN);
+      await dispatch({ agent: "worker", task: "a" });
+      await waitForProcs(h.procs, 1);
+      finishChild(h.procs[0], "first answer", EXIT_CODE_SUCCESS);
+      await settle();
+      const session = getRun("s1")?.sessionFile;
+
+      const started = await ctl({ action: "continue", id: "s1", message: "Now add tests." });
+      expect(textOf(started)).toBe(
+        [
+          "Started in background: call c2 (1 subagent). A single report for this call arrives as a follow-up message when all its subagents finish. Do not poll or wait: continue with independent work or end your turn.",
+          `- s1 worker · model zai/glm-5 · session: ${session}`,
+        ].join("\n"),
+      );
+      await waitForProcs(h.procs, 2);
+      const args = h.spawnMock.mock.calls[1][1] as string[];
+      expect(args[args.indexOf("--session") + 1]).toBe(session);
+      expect(args).toContain("Now add tests.");
+
+      emitChildEvents(h.procs[1], [assistantEnd("tests added")]);
+      h.procs[1].emit("close", EXIT_CODE_SUCCESS);
+      await settle();
+      expect(reports()).toHaveLength(2);
+      expect(reports()[1]).toBe(
+        [
+          "Subagent call c2 finished: 1/1 completed.",
+          `=== s1 worker · completed · zai/glm-5 ===\nsession: ${session}\ntests added`,
+        ].join("\n\n"),
+      );
+      expect(getCall("c2")?.runIds).toEqual(["s1"]);
+      expect(getRun("s1")?.callId).toBe("c2");
+    });
+
+    it("a requested model that is not usable keeps the run's previous model", async () => {
+      setup({}, NO_STDIN);
+      await dispatch({ agent: "worker", task: "a" });
+      await waitForProcs(h.procs, 1);
+      finishChild(h.procs[0], "done", EXIT_CODE_SUCCESS);
+      await settle();
+      const started = textOf(await ctl({ action: "continue", id: "s1", message: "more", model: "nope/x" }));
+      expect(started).toContain("- s1 worker · model zai/glm-5 (requested nope/x ignored: unknown model) · session:");
+    });
+
+    it("foreground (background off): returns the continuation's report inline", async () => {
+      setup({ backgroundSubagents: false }, NO_STDIN);
+      const first = dispatch({ agent: "worker", task: "a" });
+      await waitForProcs(h.procs, 1);
+      finishChild(h.procs[0], "first", EXIT_CODE_SUCCESS);
+      await first;
+      const pending = ctl({ action: "continue", id: "s1", message: "more" });
+      await waitForProcs(h.procs, 2);
+      finishChild(h.procs[1], "second", EXIT_CODE_SUCCESS);
+      const text = textOf(await pending);
+      expect(text.startsWith("Subagent call c2 finished: 1/1 completed.")).toBe(true);
+      expect(text.endsWith("\nsecond")).toBe(true);
+    });
+
+    it("a run stopped before it started has no session to continue", async () => {
+      setup({ subagentConcurrency: 1 }, NO_STDIN);
+      await dispatch({
+        tasks: [
+          { agent: "worker", task: "a" },
+          { agent: "reviewer", task: "b" },
+        ],
+      });
+      await waitForProcs(h.procs, 1);
+      await settle();
+      await ctl({ action: "stop", id: "s2" });
+      expect(textOf(await ctl({ action: "continue", id: "s2", message: "x" }))).toBe(
+        "Subagent s2 is not running (status: stopped).",
+      );
+      finishChild(h.procs[0], "done", EXIT_CODE_SUCCESS);
+      await settle();
+    });
+  });
+
+  it("the tool exists only in the root session", () => {
+    process.env.PI_SUBAGENT_CHILD_AGENT = "worker";
+    try {
+      setTestSettings(null);
+      const child = createDispatchHarness([{ name: "worker" }], NO_STDIN);
+      expect(child.tools.has("subagent_control")).toBe(false);
+      expect(child.tools.has("subagent")).toBe(true);
+    } finally {
+      delete process.env.PI_SUBAGENT_CHILD_AGENT;
+    }
+  });
+
+  it("model override off: the control schema has no model field", () => {
+    setup({ modelOverride: "off" }, NO_STDIN);
+    const tool = h.tools.get("subagent_control") as ToolDefinition;
+    const props = (tool.parameters as { properties: Record<string, unknown> }).properties;
+    expect(Object.keys(props)).toEqual(["action", "id", "message"]);
+  });
+
+  it("the subagent description points at subagent_control in the root session", () => {
+    setup({}, NO_STDIN);
+    expect(subagent.description).toContain("Use subagent_control to list, steer, stop, or continue subagents.");
+  });
+});
