@@ -161,6 +161,12 @@ export function getStatusIcon(status: string, runningIcon: string): string {
   return icons[status] || "○";
 }
 
+/** `<icon> <agent>` header part, followed by the dim run label when the progress carries one. */
+function agentName(p: AgentProgress, theme: ThemeLike, iconColor: string, icon: string): string {
+  const label = p.label ? ` ${theme.fg("dim", p.label)}` : "";
+  return `${theme.fg(iconColor, icon)} ${theme.fg("toolTitle", theme.bold(p.agent))}${label}`;
+}
+
 /** Status → theme color name for the icon. */
 export function getStatusColor(status: string): string {
   if (status === "completed") return "success";
@@ -554,7 +560,7 @@ export function renderCompactAgentProgress(
   const iconColor = getStatusColor(p.status);
 
   const parts: string[] = [];
-  parts.push(`${theme.fg(iconColor, icon)} ${theme.fg("toolTitle", theme.bold(p.agent))}`);
+  parts.push(agentName(p, theme, iconColor, icon));
   // Reserve spot for task — will be truncated to fit
   const TASK_PLACEHOLDER = "\x00TASK\x00";
   const taskIdx = r.task ? parts.length : -1;
@@ -664,7 +670,7 @@ export function renderAgentProgress(
     const icon = getStatusIcon(p.status, "▶");
     const iconColor = getStatusColor(p.status);
     const parts: string[] = [];
-    parts.push(`${theme.fg(iconColor, icon)} ${theme.fg("toolTitle", theme.bold(p.agent))}`);
+    parts.push(agentName(p, theme, iconColor, icon));
     if (r.model) parts.push(theme.fg("dim", r.model));
     // Freeze live stats while an agent is running in expanded view. turns/tools/io/ctx/elapsed
     // all mutate the header every event/second; a tall expanded block sits above the viewport,

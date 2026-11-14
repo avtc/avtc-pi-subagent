@@ -241,6 +241,11 @@ export function getCall(id: string): SubagentCall | undefined {
   return state().calls.get(id);
 }
 
+/** Every call of this session, oldest first. */
+export function listCalls(): SubagentCall[] {
+  return [...state().calls.values()];
+}
+
 /** Every run of this session, oldest first. */
 export function listRuns(): SubagentRun[] {
   return [...state().runs.values()];

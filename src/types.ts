@@ -62,6 +62,7 @@ export interface AgentProgress {
   contextWindow?: number; // resolved from model registry at execute() time
   error?: string; // error message for failed agents
   errorVisible?: boolean; // transient turn/LLM error visible live during a run (cleared on first new delta)
+  label?: string; // display-only run label shown dim after the agent name (subagents panel)
 }
 
 /** Result from a single subagent execution. */

@@ -1,0 +1,176 @@
+// SPDX-License-Identifier: MIT
+// SPDX-FileCopyrightText: 2026 avtc <tarasenkov@gmail.com>
+
+import type { ChildProcess } from "node:child_process";
+import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
+import type { TUI } from "@earendil-works/pi-tui";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { _resetAllTestHooks } from "../src/extension.js";
+import { getRun } from "../src/run-registry.js";
+import type { SubagentSettings } from "../src/schema.js";
+import { SubagentsPanel } from "../src/subagents-panel.js";
+import {
+  createDispatchHarness,
+  type DispatchHarness,
+  EXIT_CODE_SUCCESS,
+  emitChildEvents,
+  finishChild,
+  injectEmptyModelConfig,
+  mockTheme,
+  setTestSettings,
+  waitForProcs,
+} from "./test-helpers.js";
+
+const WITH_STDIN = true;
+const NO_STDIN = false;
+const NO_SIGNAL: AbortSignal | undefined = undefined;
+const NO_UPDATES: Parameters<ToolDefinition["execute"]>[3] = undefined;
+const WIDTH = 120;
+const ESC = "\x1b";
+const ENTER = "\r";
+const DOWN = "\x1b[B";
+
+const settle = async () => {
+  for (let i = 0; i < 20; i++) await new Promise((r) => setTimeout(r, 1));
+};
+
+type MockStdin = { write: ReturnType<typeof vi.fn> };
+const stdinCommands = (proc: ChildProcess) =>
+  (proc.stdin as unknown as MockStdin).write.mock.calls.map((c) => JSON.parse(String(c[0])) as Record<string, unknown>);
+
+describe("subagents panel", () => {
+  let h: DispatchHarness;
+  let panel: SubagentsPanel;
+  const close = vi.fn();
+  const tui = { requestRender: vi.fn(), terminal: { rows: 40, columns: WIDTH } } as unknown as TUI;
+
+  const setup = async (settings: Partial<SubagentSettings>, withStdin: boolean, params: Record<string, unknown>) => {
+    setTestSettings({ backgroundSubagents: true, spawnMode: "json", ...settings });
+    h = createDispatchHarness([{ name: "worker" }, { name: "reviewer" }], withStdin);
+    h.emitter.emit("session_start", { type: "session_start", reason: "startup" }, h.ctx);
+    await (h.tools.get("subagent") as ToolDefinition).execute("id", params, NO_SIGNAL, NO_UPDATES, h.ctx);
+    panel = new SubagentsPanel(tui, mockTheme, close);
+  };
+
+  const screen = () => panel.render(WIDTH).join("\n");
+
+  beforeEach(() => {
+    _resetAllTestHooks();
+    injectEmptyModelConfig();
+    close.mockReset();
+  });
+
+  afterEach(() => {
+    panel?.dispose();
+    _resetAllTestHooks();
+  });
+
+  it("lists calls with their runs; the selected run is marked; finished runs collapse to one line", async () => {
+    await setup({}, NO_STDIN, {
+      tasks: [
+        { agent: "worker", task: "build it" },
+        { agent: "reviewer", task: "review it" },
+      ],
+    });
+    await waitForProcs(h.procs, 2);
+    finishChild(h.procs[1], "looks good", EXIT_CODE_SUCCESS);
+    await settle();
+    const lines = panel.render(WIDTH);
+    expect(lines[0]).toBe("Subagents");
+    const text = lines.join("\n");
+    expect(text).toMatch(/parallel · 1\/2 .*· c1 · background/);
+    expect(text).toMatch(/› ├ \S worker s1 · build it/); // running: spinner frame
+    expect(text).toMatch(/└ ✓ reviewer s2 · review it/);
+    expect(text).not.toContain("looks good"); // finished run: header line only
+    expect(lines[lines.length - 1]).toBe("↑↓ select · enter open · x stop · esc close");
+  });
+
+  it("enter opens the detail view (expanded render + session line); esc goes back, esc again closes", async () => {
+    await setup({}, NO_STDIN, { agent: "worker", task: "build it" });
+    await waitForProcs(h.procs, 1);
+    emitChildEvents(h.procs[0], [
+      { type: "tool_execution_start", toolCallId: "t1", toolName: "read", args: { path: "a.ts" } },
+    ]);
+    panel.handleInput(ENTER);
+    const text = screen();
+    const flat = (s: string) => s.replace(/\s+/g, "");
+    expect(flat(text)).toContain(flat(`session: ${getRun("s1")?.sessionFile}`)); // wrapped, not cut
+    expect(text).toContain("→ read");
+    expect(text).toContain("following · ↑↓ PgUp PgDn scroll · x stop · esc back");
+    panel.handleInput(ESC);
+    expect(screen()).toContain("enter open");
+    panel.handleInput(ESC);
+    expect(close).toHaveBeenCalled();
+  });
+
+  it("x asks for confirmation; a second x stops the selected run", async () => {
+    await setup({}, NO_STDIN, { agent: "worker", task: "a" });
+    await waitForProcs(h.procs, 1);
+    panel.handleInput("x");
+    expect(screen()).toContain("Press x again to stop worker s1");
+    expect(h.procs[0].kill).not.toHaveBeenCalled();
+    panel.handleInput("x");
+    expect(h.procs[0].kill).toHaveBeenCalledWith("SIGTERM");
+    h.procs[0].emit("close", 143);
+    await settle();
+    expect(getRun("s1")?.status).toBe("stopped");
+    // A panel stop still reports to the agent as a follow-up.
+    expect(h.pi.sendMessage).toHaveBeenCalledTimes(1);
+  });
+
+  it("another key cancels a pending stop", async () => {
+    await setup({}, NO_STDIN, { agent: "worker", task: "a" });
+    await waitForProcs(h.procs, 1);
+    panel.handleInput("x");
+    panel.handleInput(DOWN);
+    panel.handleInput("x");
+    expect(h.procs[0].kill).not.toHaveBeenCalled();
+    finishChild(h.procs[0], "done", EXIT_CODE_SUCCESS);
+    await settle();
+  });
+
+  it("detail view: s opens a steer input; enter sends it to the RPC child", async () => {
+    await setup({ spawnMode: "rpc" }, WITH_STDIN, { agent: "worker", task: "a" });
+    await waitForProcs(h.procs, 1);
+    panel.handleInput(ENTER);
+    expect(screen()).toContain("s steer");
+    panel.handleInput("s");
+    expect(screen()).toContain("enter send · esc cancel");
+    for (const ch of "go left") panel.handleInput(ch);
+    panel.handleInput(ENTER);
+    expect(stdinCommands(h.procs[0]).some((c) => c.streamingBehavior === "steer" && c.message === "go left")).toBe(
+      true,
+    );
+    expect(screen()).toContain("Sent.");
+  });
+
+  it("JSON runs offer no steering", async () => {
+    await setup({}, NO_STDIN, { agent: "worker", task: "a" });
+    await waitForProcs(h.procs, 1);
+    panel.handleInput(ENTER);
+    expect(screen()).not.toContain("s steer");
+    panel.handleInput("s");
+    expect(screen()).not.toContain("enter send");
+  });
+
+  it("an empty session says so", () => {
+    setTestSettings(null);
+    panel = new SubagentsPanel(tui, mockTheme, close);
+    expect(screen()).toContain("No subagents in this session.");
+  });
+
+  it("registers alt+s and /subagents in the root session; outside the TUI it explains why", async () => {
+    await setup({}, NO_STDIN, { agent: "worker", task: "a" });
+    expect(h.pi.registerShortcut).toHaveBeenCalledWith(
+      "alt+s",
+      expect.objectContaining({ description: "Open the subagents panel" }),
+    );
+    const notify = vi.fn();
+    const shortcut = h.pi.registerShortcut.mock.calls[0][1] as { handler: (ctx: unknown) => Promise<void> };
+    await shortcut.handler({ mode: "rpc", ui: { notify } });
+    expect(notify).toHaveBeenCalledWith("The subagents panel needs the interactive terminal UI.", "warning");
+    await waitForProcs(h.procs, 1);
+    finishChild(h.procs[0], "done", EXIT_CODE_SUCCESS);
+    await settle();
+  });
+});

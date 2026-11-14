@@ -127,6 +127,7 @@ import {
   loadSubagentConfig,
   loadSubagentModelConfig,
 } from "./subagent-config.js";
+import { SubagentsPanel } from "./subagents-panel.js";
 import { _resetToolEnforcementState, enforceChildToolPolicy, hardStop } from "./tool-enforcement.js";
 import { resolveToolPolicy } from "./tool-resolution.js";
 import type { SingleResult, SubagentDetails, ThemeLike } from "./types.js";
@@ -783,6 +784,25 @@ export default function subagentExtension(pi: ExtensionAPI): void {
       })
     : null;
   if (controlTool) pi.registerTool(controlTool);
+
+  // The subagents panel (list / detail / steer / stop) — root-session terminal UI.
+  const openPanel = async (ctx: ExtensionContext): Promise<void> => {
+    if (ctx.mode !== "tui") {
+      ctx.ui.notify("The subagents panel needs the interactive terminal UI.", "warning");
+      return;
+    }
+    await ctx.ui.custom<void>(
+      (tui, theme, _keybindings, done) => new SubagentsPanel(tui, theme as unknown as ThemeLike, () => done()),
+      { overlay: true, overlayOptions: { width: "90%", maxHeight: "85%", anchor: "center" } },
+    );
+  };
+  if (isRootSession()) {
+    pi.registerShortcut("alt+s", { description: "Open the subagents panel", handler: openPanel });
+    pi.registerCommand("subagents", {
+      description: "Show subagents of this session (list, live transcript, steer, stop)",
+      handler: (_args, ctx) => openPanel(ctx),
+    });
+  }
 
   // Follow-up reports of background calls.
   pi.registerMessageRenderer<ReportDetails>(REPORT_MESSAGE_TYPE, (message, { expanded }, theme) =>
