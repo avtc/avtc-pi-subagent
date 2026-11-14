@@ -6,15 +6,15 @@
  *
  * Caching strategy: module-level `let` cache + session_start invalidation
  * (NOT globalThis/mtime). Reads the `avtc-pi-subagent` section, parsing BOTH the
- * model-routing keys (`subagent-models`, `default-model`) AND the agent-control
- * keys (`subagent-tools`, `tool-sets`, `hidden-agents`, `disabled-agents`).
+ * model-routing keys (`subagent-models`, `default-model`, `agent-selectable-models`) AND the
+ * agent-control keys (`subagent-tools`, `tool-sets`, `hidden-agents`, `disabled-agents`).
  *
  * Settings files:
  *  global: <globalDir>/settings.json where globalDir is typically ~/.pi/agent
  *  project: <cwd>/.pi/settings.json
  *
  * Merge: `subagent-models` merges per-key (project overrides global); the scalar
- * `default-model` is present-wins; `subagent-tools` deep-merges per key
+ * `default-model` and `agent-selectable-models` are present-wins; `subagent-tools` deep-merges per key
  * (add/block union deduped, only project-replaces-global); `tool-sets` merges
  * per-name (project replaces global); `hidden-agents`/`disabled-agents` union
  * deduped.
@@ -37,6 +37,9 @@ export type ModelOverride = string | string[];
 export interface SubagentModelConfig {
   "subagent-models": Record<string, ModelOverride>;
   "default-model": string | null;
+  /** `provider/id` literals or `*` globs the calling agent may pass as a subagent model. Absent =
+   *  fall back to pi's `enabledModels`; present-but-empty = no model is selectable. */
+  "agent-selectable-models"?: string[];
 }
 
 /** A tool-policy entry: add (union into base), block (remove), only (whitelist replace). */
@@ -223,7 +226,8 @@ function validateSectionStructure(
         break;
       }
       case "hidden-agents":
-      case "disabled-agents": {
+      case "disabled-agents":
+      case "agent-selectable-models": {
         if (!isStringArray(val)) {
           errors.push(`${origin}: \`${key}\` must be a string array, got ${JSON.stringify(val)}`);
           break;
@@ -317,6 +321,10 @@ function mergeConfigs(global: SubagentConfig, project: SubagentConfig, errors: s
     }
   }
   if (Object.keys(mergedTools).length) cfg["subagent-tools"] = mergedTools;
+
+  // agent-selectable-models: present-wins (a project narrows the set; [] is a valid present value)
+  const selectable = project["agent-selectable-models"] ?? global["agent-selectable-models"];
+  if (selectable) cfg["agent-selectable-models"] = [...selectable];
 
   // tool-sets: per-name project-replaces-global
   const mergedSets: Record<string, string[]> = { ...(global["tool-sets"] ?? {}), ...(project["tool-sets"] ?? {}) };

@@ -23,7 +23,7 @@ import { buildSubagentEnv } from "./env.js";
 import { buildForkInstruction, getForkAgentSuffix } from "./fork.js";
 import type { ProcessRegistry } from "./lifecycle.js";
 import { log } from "./log.js";
-import { compileGlob } from "./model-resolution.js";
+import { compileGlob, type IgnoredModelRequest } from "./model-resolution.js";
 import {
   createDefaultProgress,
   createPlaceholderResult,
@@ -229,6 +229,8 @@ interface SubagentStreamEvent {
 export interface RunSingleAgentOptions {
   /** Model override from caller (takes priority over agent frontmatter and parent model). */
   modelOverride?: string;
+  /** The agent-requested model that resolution did not use, and why (surfaced in the result). */
+  modelIgnored?: IgnoredModelRequest;
   /** Fork session file path (set when fork mode is used). */
   forkSessionFile?: string;
   /** Parent session model (for fork fallback). */
@@ -243,6 +245,22 @@ export interface RunSingleAgentOptions {
   /** Agent-name globs from `hidden-agents` config: used only to keep hidden names out of the
    *  unknown-agent available list (hidden agents stay callable — they are NOT spawn-rejected). */
   hiddenAgentGlobs?: string[];
+}
+
+/** Find an agent by its dispatched name: the exact name first, then the base name when a `-fork`
+ *  suffix was applied to an agent that has no dedicated fork definition. `baseName` is set only
+ *  when the fallback matched. */
+export function findAgentByName(
+  agents: AgentConfig[],
+  agentName: string,
+): { agent: AgentConfig; baseName: string | undefined } | undefined {
+  const exact = agents.find((a) => a.name === agentName);
+  if (exact) return { agent: exact, baseName: undefined };
+  const suffix = getForkAgentSuffix();
+  if (!agentName.endsWith(suffix)) return undefined;
+  const baseName = agentName.slice(0, -suffix.length);
+  const base = agents.find((a) => a.name === baseName);
+  return base ? { agent: base, baseName } : undefined;
 }
 
 /** No step number — used for parallel/single dispatch where steps aren't tracked. */
@@ -284,6 +302,7 @@ export async function runSingleAgent(
 ): Promise<SingleResult> {
   const {
     modelOverride,
+    modelIgnored,
     forkSessionFile,
     parentModel,
     contextWindow,
@@ -292,17 +311,9 @@ export async function runSingleAgent(
     hiddenAgentGlobs,
   } = options;
 
-  const FORK_AGENT_SUFFIX = getForkAgentSuffix();
-  let resolvedAgent = agents.find((a) => a.name === agentName);
-  let resolvedBaseName: string | undefined;
+  const found = findAgentByName(agents, agentName);
 
-  // Fallback: strip -fork suffix if agent not found directly
-  if (!resolvedAgent && agentName.endsWith(FORK_AGENT_SUFFIX)) {
-    resolvedBaseName = agentName.slice(0, -FORK_AGENT_SUFFIX.length);
-    resolvedAgent = agents.find((a) => a.name === resolvedBaseName);
-  }
-
-  if (!resolvedAgent) {
+  if (!found) {
     // Filter the available-agent list so hidden/disabled names are not leaked in the error
     // response (a hidden agent is still callable, but advertising it defeats the hiding).
     const visible = agents.filter((a) => isVisible(a, hiddenAgentGlobs ?? [], disabledAgentGlobs ?? []));
@@ -316,7 +327,7 @@ export async function runSingleAgent(
   // (the agent is hidden from announcements AND cannot be dispatched).
   const disabledGlobs = disabledAgentGlobs ?? [];
   if (disabledGlobs.length > 0) {
-    const names = resolvedBaseName ? [agentName, resolvedBaseName] : [agentName];
+    const names = found.baseName ? [agentName, found.baseName] : [agentName];
     const isDisabled = names.some((nm) => disabledGlobs.some((g) => compileGlob(g).test(nm)));
     if (isDisabled) {
       return failedPlaceholder(agentName, task, step, `Agent "${agentName}" is disabled by policy.`);
@@ -340,7 +351,7 @@ export async function runSingleAgent(
 
   // Shallow-copy and inject skills. injectSkills creates a new object,
   // preventing mutation of the shared discovery cache.
-  const agent = injectSkills(resolvedAgent, cwd || defaultCwd);
+  const agent = injectSkills(found.agent, cwd || defaultCwd);
   // Compute isFork once — used for template substitution and flag gating.
   const isFork = !!forkSessionFile;
 
@@ -388,6 +399,7 @@ export async function runSingleAgent(
     model: effectiveModel,
     step,
   });
+  if (modelIgnored) currentResult.modelIgnored = modelIgnored;
 
   if (contextWindow) {
     currentResult.progress.contextWindow = contextWindow;

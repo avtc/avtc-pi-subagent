@@ -3,7 +3,7 @@
 
 /**
  * Glob + specificity matching and per-matched-key rotation for the
- * `subagent-models` config (Phase 1 of the layered resolution).
+ * `subagent-models` config (the user-config step of the layered resolution).
  *
  * Matching (no special `-fork` logic — the suffix is just characters in the
  * agent name, so `*-fork` naturally wins over `*` on specificity):
@@ -21,6 +21,8 @@
  * full pi process restart (+ appendix user decision).
  */
 
+import type { RequestedModelCheck } from "./model-allowlist.js";
+import type { ModelOverrideMode } from "./schema.js";
 import type { ModelOverride, SubagentModelConfig } from "./subagent-config.js";
 
 // --- glob engine ---
@@ -180,7 +182,7 @@ function pickRotated(override: ModelOverride, matchedKey: string): string | unde
 }
 
 /**
- * Resolve a subagent's model for Phase 1: match the agent name against the
+ * Resolve a subagent's model from the user config: match the agent name against the
  * `subagent-models` keys via specificity, then pick (rotating arrays). Returns
  * `undefined` when no key matches (so the layered resolver can fall through to
  * the next phase — ).
@@ -193,52 +195,79 @@ export function resolveSubagentModel(agentName: string, config: SubagentModelCon
   return pickRotated(config["subagent-models"][matchedKey], matchedKey);
 }
 
-/** A registered model-resolution hook (Phase 2), as exposed by addModelResolver.
+/** A registered model-resolution hook, as exposed by addModelResolver.
  *
- *  INVARIANT: `explicitModel` is ALWAYS `undefined` when a hook is invoked. Phase 0
- *  of `resolveModelLayered` short-circuits on a truthy explicit `--model` param
- *  BEFORE any Phase 2 hook runs, so hooks are only reached when no explicit model
- *  was passed. The field remains in the context type for API stability, but hooks
- *  MUST NOT branch on it (doing so would re-implement Phase 0's job and is dead
- *  logic — see known-issue ). A Phase 2 hook should resolve purely from the
- *  agent name / external state. */
+ *  INVARIANT: `explicitModel` is ALWAYS `undefined` when a hook is invoked. An accepted
+ *  agent-requested model is consumed before the hooks in every override mode, so hooks are only
+ *  reached when no usable request exists. The field remains in the context type for API
+ *  stability, but hooks MUST NOT branch on it. A hook should resolve purely from the agent name /
+ *  external state. */
 export type ModelResolverHook = (ctx: { agentName: string; explicitModel: string | undefined }) => string | undefined;
 
+/** Why an agent-requested model was not used. */
+export type ModelIgnoredReason = "disabled" | "not-allowed" | "unknown" | "pinned";
+
+/** An agent-requested model that resolution did not use, with the reason. */
+export interface IgnoredModelRequest {
+  requested: string;
+  reason: ModelIgnoredReason;
+}
+
+/** Result of the layered resolution: the resolved model (`undefined` = fall through to the agent
+ *  frontmatter / parent model) and, when the agent requested a model that was not used, why. */
+export interface LayeredModelResult {
+  model: string | undefined;
+  ignored: IgnoredModelRequest | undefined;
+}
+
+/** Sentinel: no agent-requested model was ignored. */
+const NOT_IGNORED: IgnoredModelRequest | undefined = undefined;
+
 /**
- * The synchronous 5-phase precedence core that the `resolveModelForAgent`
- * closure delegates to. Extracted so the precedence ordering is directly testable
- * (the dispatch tests exercise the real closure via spawning, but cannot assert
- * phase order; this function lets a unit test pin it).
+ * The synchronous precedence core the dispatch closure delegates to. Extracted so the ordering is
+ * directly testable.
  *
- *  Phase 0: explicit `--model` param short-circuits.
- *  Phase 1: built-in subagent-models match (highest config priority).
- *  Phase 2: registered hooks, first-wins.
- *  Phase 3: built-in subagent default-model.
- *  Phase 4: fall through (return undefined; process-runner applies agent.model ?? parentModel).
+ *  - `agent-first`:  requested → subagent-models → hooks → default-model
+ *  - `config-first`: subagent-models → requested → hooks → default-model
+ *  - `off`:          requested ignored → subagent-models → hooks → default-model
+ *  Then (outside this function) agent frontmatter → parent model.
  *
- * `modelConfig` and `hooks` are passed in (no settings.json disk read here — that
- * happens in the closure before calling this). NOTE: Phase 1 array matching DOES
- * advance the per-key rotation counter on globalThis (intended side effect, see
- * pickRotated); single-string matches and misses are side-effect-free.
+ * `checkRequested` validates the request against the allowed-model set; a rejected request is
+ * treated as absent. `modelConfig` and `hooks` are passed in (no disk read here). NOTE: a
+ * subagent-models array match advances the per-key rotation counter on globalThis (intended side
+ * effect, see pickRotated); single-string matches and misses are side-effect-free.
  */
 export function resolveModelLayered(
   agentName: string,
-  explicitModel: string | undefined,
+  requested: string | undefined,
   modelConfig: SubagentModelConfig,
   hooks: readonly ModelResolverHook[],
-): string | undefined {
-  // Phase 0: explicit --model param short-circuits everything.
-  if (explicitModel) return explicitModel;
-  // Phase 1: built-in subagent-models match (highest config priority).
-  const phase1 = resolveSubagentModel(agentName, modelConfig);
-  if (phase1 !== undefined) return phase1;
-  // Phase 2: registered hooks, first-wins.
-  for (const resolver of hooks) {
-    const result = resolver({ agentName, explicitModel });
-    if (result !== undefined) return result;
+  mode: ModelOverrideMode,
+  checkRequested: (requested: string) => RequestedModelCheck,
+): LayeredModelResult {
+  let accepted: string | undefined;
+  let ignored = NOT_IGNORED;
+  if (requested) {
+    if (mode === "off") {
+      ignored = { requested, reason: "disabled" };
+    } else {
+      const check = checkRequested(requested);
+      if (check.status === "ok") accepted = check.model;
+      else ignored = { requested, reason: check.status };
+    }
   }
-  // Phase 3: built-in subagent default-model.
-  if (modelConfig["default-model"]) return modelConfig["default-model"];
-  // Phase 4: fall through to agent.model ?? parentModel (process-runner.ts).
-  return undefined;
+  if (accepted && mode === "agent-first") return { model: accepted, ignored: NOT_IGNORED };
+  // User config: subagent-models (agent name / glob, with rotation).
+  const configured = resolveSubagentModel(agentName, modelConfig);
+  if (configured !== undefined) {
+    return { model: configured, ignored: accepted ? { requested: requested ?? accepted, reason: "pinned" } : ignored };
+  }
+  if (accepted) return { model: accepted, ignored: NOT_IGNORED };
+  // Registered hooks, first-wins.
+  for (const resolver of hooks) {
+    const result = resolver({ agentName, explicitModel: undefined });
+    if (result !== undefined) return { model: result, ignored };
+  }
+  // Built-in default-model; otherwise fall through to agent.model ?? parentModel (process-runner.ts).
+  return { model: modelConfig["default-model"] ?? undefined, ignored };
 }

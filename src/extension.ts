@@ -43,12 +43,14 @@ import {
 import { _modelResolvers, _promptTransformers } from "./hooks.js";
 import { getParentPid, ParentWatchdog, ProcessRegistry } from "./lifecycle.js";
 import { log, NO_ERROR } from "./log.js";
-import { type ModelResolverHook, resolveModelLayered } from "./model-resolution.js";
+import { type AllowedModels, checkRequestedModel, computeAllowedModels, modelRef } from "./model-allowlist.js";
+import { type IgnoredModelRequest, type ModelResolverHook, resolveModelLayered } from "./model-resolution.js";
 import {
   _resetFs,
   _resetSpawn,
   _setFs,
   _setSpawn,
+  findAgentByName,
   getSubagentSessionFile,
   mapWithConcurrencyLimit,
   NO_STEP,
@@ -96,7 +98,7 @@ import {
   truncateTask,
   truncateThemedLine,
 } from "./rendering.js";
-import { _resetGetSubagentSettings, initSubagentSettings } from "./settings-ui.js";
+import { _resetGetSubagentSettings, getSubagentSettings, initSubagentSettings } from "./settings-ui.js";
 import {
   _resetSkillResolution,
   addSkillPaths,
@@ -128,6 +130,12 @@ const MAX_PARALLEL_TASKS = 16;
  *  pass this (not a bare `undefined`) at factory time when there is no discovery to inject (the
  *  function then discovers fresh). Named per the no-bare-literals convention. */
 const NO_DISCOVERY_INJECTION: AgentDiscoveryResult | undefined = undefined;
+
+/** Sentinel for buildDescription: no selectable-model list to announce. */
+const NO_SELECTABLE_MODELS: AllowedModels = null;
+
+/** Sentinel: no allowed-model snapshot taken yet (before the first refresh point). */
+const NO_ALLOWED_MODELS_SNAPSHOT: { models: AllowedModels } | null = null;
 
 // ── Injectable test hooks ──────────────────────────────────────────────────
 
@@ -204,29 +212,60 @@ export { _resetFs, _setFs, _setSpawn };
 
 // ── Tool parameter schema ──────────────────────────────────────────────────
 
-const MODEL_OVERRIDE_DESCRIPTION =
-  "Override model as provider/id (e.g. test-provider/model-b). Takes priority over agent frontmatter model.";
+const CALL_MODEL_DESCRIPTION =
+  "Optional model as provider/id for every subagent in this call. Used only if allowed; otherwise the default model is used. The result shows the model actually used.";
 
-const TaskItem = Type.Object({
+const ITEM_MODEL_DESCRIPTION = "Optional model as provider/id for this subagent; overrides the call-level model.";
+
+const TASK_ITEM_FIELDS = {
   agent: Type.String({ description: "Name of the agent to invoke" }),
   task: Type.String({ description: "Task to delegate to the agent" }),
   cwd: Type.Optional(Type.String({ description: "Working directory for the agent process" })),
-});
+};
 
-const ChainItem = Type.Object({
+const CHAIN_ITEM_FIELDS = {
   agent: Type.String({ description: "Name of the agent to invoke" }),
   task: Type.String({ description: "Task with optional {previous} placeholder for prior output" }),
   cwd: Type.Optional(Type.String({ description: "Working directory for the agent process" })),
-});
+};
+
+const ITEM_MODEL_FIELD = Type.Optional(Type.String({ description: ITEM_MODEL_DESCRIPTION }));
+
+const TaskItem = Type.Object({ ...TASK_ITEM_FIELDS, model: ITEM_MODEL_FIELD });
+const ChainItem = Type.Object({ ...CHAIN_ITEM_FIELDS, model: ITEM_MODEL_FIELD });
+
+const SINGLE_AGENT_PARAM = Type.Optional(Type.String({ description: "Name of the agent to invoke (for single mode)" }));
+const SINGLE_TASK_PARAM = Type.Optional(Type.String({ description: "Task to delegate (for single mode)" }));
+const SINGLE_CWD_PARAM = Type.Optional(
+  Type.String({ description: "Working directory for the agent process (single mode)" }),
+);
+const TASKS_OPTIONS = { description: "Array of {agent, task} for parallel execution" };
+const CHAIN_OPTIONS = { description: "Array of {agent, task} for sequential execution" };
 
 const SubagentParams = Type.Object({
-  agent: Type.Optional(Type.String({ description: "Name of the agent to invoke (for single mode)" })),
-  task: Type.Optional(Type.String({ description: "Task to delegate (for single mode)" })),
-  tasks: Type.Optional(Type.Array(TaskItem, { description: "Array of {agent, task} for parallel execution" })),
-  chain: Type.Optional(Type.Array(ChainItem, { description: "Array of {agent, task} for sequential execution" })),
-  cwd: Type.Optional(Type.String({ description: "Working directory for the agent process (single mode)" })),
-  model: Type.Optional(Type.String({ description: MODEL_OVERRIDE_DESCRIPTION })),
+  agent: SINGLE_AGENT_PARAM,
+  task: SINGLE_TASK_PARAM,
+  tasks: Type.Optional(Type.Array(TaskItem, TASKS_OPTIONS)),
+  chain: Type.Optional(Type.Array(ChainItem, CHAIN_OPTIONS)),
+  cwd: SINGLE_CWD_PARAM,
+  model: Type.Optional(Type.String({ description: CALL_MODEL_DESCRIPTION })),
 });
+
+/** The same schema without any `model` field — registered while the agent model override is off,
+ *  so the agent is not offered a parameter that would be ignored. */
+const SubagentParamsNoModel = Type.Object({
+  agent: SINGLE_AGENT_PARAM,
+  task: SINGLE_TASK_PARAM,
+  tasks: Type.Optional(Type.Array(Type.Object(TASK_ITEM_FIELDS), TASKS_OPTIONS)),
+  chain: Type.Optional(Type.Array(Type.Object(CHAIN_ITEM_FIELDS), CHAIN_OPTIONS)),
+  cwd: SINGLE_CWD_PARAM,
+});
+
+/** The parameter schema to register. The no-model schema is a strict subset of the full one (only
+ *  optional fields removed), so execute's params type stays the full schema's. */
+function subagentParamsFor(withModel: boolean): typeof SubagentParams {
+  return withModel ? SubagentParams : (SubagentParamsNoModel as unknown as typeof SubagentParams);
+}
 
 // ── Internal helpers ───────────────────────────────────────────────────────
 
@@ -430,6 +469,32 @@ function formatVisibleAgentList(agents: AgentConfig[], hiddenGlobs: string[], di
     .join(", ");
 }
 
+/** The model a subagent runs with (after the frontmatter / parent fallback) and, when the agent
+ *  requested a different one, why the request was not used. */
+interface ResolvedSubagentModel {
+  model: string | undefined;
+  ignored: IgnoredModelRequest | undefined;
+}
+
+/** Context fields the model-allowlist helpers read (a subset of the tool / event context). */
+interface ModelContext {
+  modelRegistry?: { getAvailable(): ReadonlyArray<{ provider: string; id: string }> };
+  scopedModels?: ReadonlyArray<{ model: { provider: string; id: string } }>;
+}
+
+/** `provider/id` refs of the models with configured auth (empty when no registry is available). */
+function availableModelRefs(ctx: ModelContext): string[] {
+  return ctx.modelRegistry ? ctx.modelRegistry.getAvailable().map(modelRef) : [];
+}
+
+/** The allowed-model set for this session: the `agent-selectable-models` config key, else pi's
+ *  scoped `enabledModels`, else no list. */
+function allowedModelsFor(ctx: ModelContext, availableRefs: readonly string[]): AllowedModels {
+  const patterns = _loadSubagentModelConfig(globalSettingsDir, process.cwd())["agent-selectable-models"];
+  const scopedRefs = (ctx.scopedModels ?? []).map((s) => modelRef(s.model));
+  return computeAllowedModels(patterns, scopedRefs, availableRefs);
+}
+
 export default function subagentExtension(pi: ExtensionAPI): void {
   // Reload-safe idempotency guard: once wired, subsequent invocations no-op. This lets the
   // package coexist when both bundled into the avtc-pi umbrella and installed standalone.
@@ -484,7 +549,7 @@ export default function subagentExtension(pi: ExtensionAPI): void {
    * pi.registerTool keys tools by name in a Map, so re-registering updates
    * the description in place and calls refreshTools.
    */
-  const buildDescription = (injected: AgentDiscoveryResult | undefined): string => {
+  const buildDescription = (injected: AgentDiscoveryResult | undefined, selectableModels: AllowedModels): string => {
     const discovery = injected ?? _cachedDiscover(process.cwd());
     const { hidden, disabled } = loadVisibilityGlobs();
     const list = formatVisibleAgentList(discovery.agents, hidden, disabled);
@@ -493,18 +558,27 @@ export default function subagentExtension(pi: ExtensionAPI): void {
     // user can spawn *-fork agents dynamically, and other extensions can call
     // addAgentsPaths after tool registration.
     const runtimeNote = "Other agents may be available at runtime — use them when instructed.";
-    return [
+    const parts = [
       "Delegate tasks to specialized subagents with isolated context.",
       "Modes: single (agent + task), parallel (tasks array), chain (sequential with {previous} placeholder).",
       `Available agents: ${list}.`,
       runtimeNote,
-    ].join(" ");
+    ];
+    if (selectableModels && selectableModels.length > 0) {
+      parts.push(`Models you may pass in \`model\`: ${selectableModels.join(", ")}.`);
+    }
+    return parts.join(" ");
   };
+
+  /** The allowed-model set frozen at the last refresh point (session start / compaction), so the
+   *  models listed in the description and the ones accepted at dispatch never disagree. `null`
+   *  until the first refresh (dispatch then computes it from its own context). */
+  let allowedModelsSnapshot: { models: AllowedModels } | null = NO_ALLOWED_MODELS_SNAPSHOT;
 
   const subagentTool: ToolDefinition<typeof SubagentParams, SubagentDetails> = {
     name: "subagent",
     label: "Subagent",
-    description: buildDescription(NO_DISCOVERY_INJECTION),
+    description: buildDescription(NO_DISCOVERY_INJECTION, NO_SELECTABLE_MODELS),
     parameters: SubagentParams,
 
     async execute(_toolCallId, params, signal, onUpdate, ctx) {
@@ -521,24 +595,20 @@ export default function subagentExtension(pi: ExtensionAPI): void {
       // Capture parent session model for fork fallback
       const parentModel = ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined;
 
-      /** Resolve context window using the module-scoped helper with this execute's ctx. */
-      const resolveContextWindowLocal = (modelString: string | undefined) =>
-        resolveContextWindow(modelString, ctx.modelRegistry);
-
       /** Build the RunSingleAgentOptions shared by all three dispatch modes. The per-site fields
-       *  (resolved model, fork session file, context window) vary; the rest (parent model, the
-       *  shared prompt-transformer pipeline, and the config-driven visibility globs threaded so
-       *  disabled agents are spawn-rejected and hidden agents stay out of error listings) is
-       *  common, so it lives here once. */
+       *  (resolved model + provenance, fork session file, context window) vary; the rest (parent
+       *  model, the shared prompt-transformer pipeline, and the config-driven visibility globs
+       *  threaded so disabled agents are spawn-rejected and hidden agents stay out of error
+       *  listings) is common, so it lives here once. */
       const buildRunOptions = (
-        modelOverride: string | undefined,
+        resolved: ResolvedSubagentModel,
         forkSessionFile: string | undefined,
-        contextWindow: number | undefined,
       ): RunSingleAgentOptions => ({
-        modelOverride,
+        modelOverride: resolved.model,
+        modelIgnored: resolved.ignored,
         forkSessionFile,
         parentModel,
-        contextWindow,
+        contextWindow: resolveContextWindow(resolved.model, ctx.modelRegistry),
         transformPrompt: async (sp, transformCtx) => {
           let result = sp;
           for (const fn of _promptTransformers) result = await fn(result, transformCtx);
@@ -634,17 +704,28 @@ export default function subagentExtension(pi: ExtensionAPI): void {
       // serialized to PI_SETTINGS_SUBAGENT env var by loadSettingsIntoMemory.
       // No host-provided getSettings hook needed.
 
-      // --- Model resolution: 5-layer precedence ---
-      // Phase 0 explicit param > Phase 1 built-in subagent-models (agent/glob)
-      // > Phase 2 registered hooks (first-wins)
-      // > Phase 3 built-in subagent default-model > Phase 4 fall through
-      // (process-runner.ts applies modelOverride ?? agent.model ?? parentModel).
-      // The pure precedence ordering lives in resolveModelLayered (directly unit-tested);
-      // this closure only supplies the live config (re-read per call so session_start
-      // invalidation takes effect) and the hook array.
-      const resolveModelForAgent = (agentName: string, explicitModel: string | undefined): string | undefined => {
+      // --- Model resolution ---
+      // The precedence ordering per override mode lives in resolveModelLayered (directly
+      // unit-tested); this closure supplies the live config (re-read per call so session_start
+      // invalidation takes effect), the hook array, the override mode, and the allowed-model
+      // check, then applies the agent frontmatter / parent-model fallback so the result is the
+      // model the subagent actually runs with (reported back to the calling agent).
+      const modelOverrideMode = getSubagentSettings().modelOverride;
+      const availableRefs = availableModelRefs(ctx);
+      const allowedModels = allowedModelsSnapshot ? allowedModelsSnapshot.models : allowedModelsFor(ctx, availableRefs);
+      const checkRequested = (requested: string) => checkRequestedModel(requested, allowedModels, availableRefs);
+      const resolveModelForAgent = (agentName: string, requested: string | undefined): ResolvedSubagentModel => {
         const modelConfig = _loadSubagentModelConfig(globalSettingsDir, process.cwd());
-        return resolveModelLayered(agentName, explicitModel, modelConfig, _modelResolvers);
+        const layered = resolveModelLayered(
+          agentName,
+          requested,
+          modelConfig,
+          _modelResolvers,
+          modelOverrideMode,
+          checkRequested,
+        );
+        const frontmatterModel = findAgentByName(agents, agentName)?.agent.model;
+        return { model: layered.model ?? frontmatterModel ?? parentModel, ignored: layered.ignored };
       };
 
       // --- Chain mode ---
@@ -652,9 +733,15 @@ export default function subagentExtension(pi: ExtensionAPI): void {
         const results: SingleResult[] = [];
         let previousOutput = "";
         const forkMode = process.env.PI_SUBAGENT_FORK_MODE;
+        const callModel = params.model;
+        // Resolve every step's model up front so the models are known at dispatch time.
+        const steps = params.chain.map((step) => {
+          const agentName = applyForkSuffix(step.agent, forkMode);
+          return { step, agentName, resolved: resolveModelForAgent(agentName, step.model ?? callModel) };
+        });
 
-        for (let i = 0; i < params.chain.length; i++) {
-          const step = params.chain[i];
+        for (let i = 0; i < steps.length; i++) {
+          const { step, agentName: chainAgentName, resolved: chainResolved } = steps[i];
           const taskWithContext = step.task.replace(/\{previous\}/g, previousOutput);
 
           const chainUpdate = onUpdate
@@ -671,8 +758,6 @@ export default function subagentExtension(pi: ExtensionAPI): void {
               }
             : undefined;
 
-          const chainAgentName = applyForkSuffix(step.agent, forkMode);
-          const chainResolvedModel = resolveModelForAgent(chainAgentName, params.model);
           const result = await runSingleAgent(
             ctx.cwd,
             agents,
@@ -686,11 +771,7 @@ export default function subagentExtension(pi: ExtensionAPI): void {
             registry,
             gate,
             runId,
-            buildRunOptions(
-              chainResolvedModel,
-              await resolveForkSessionFile(chainAgentName, runId, i + 1),
-              resolveContextWindowLocal(chainResolvedModel),
-            ),
+            buildRunOptions(chainResolved, await resolveForkSessionFile(chainAgentName, runId, i + 1)),
           );
 
           results.push(result);
@@ -714,9 +795,8 @@ export default function subagentExtension(pi: ExtensionAPI): void {
 
       // --- Shared parallel task execution ---
       const runParallelTasks = async (
-        tasks: { agent: string; task: string; cwd?: string }[],
-        modelOverride: string | undefined,
-        resolveModelFn: typeof resolveModelForAgent,
+        tasks: { agent: string; task: string; cwd?: string; model?: string }[],
+        callModel: string | undefined,
       ): Promise<{ results: SingleResult[]; allResults: SingleResult[] }> => {
         const allResults: SingleResult[] = new Array(tasks.length);
         for (let i = 0; i < tasks.length; i++) {
@@ -740,7 +820,7 @@ export default function subagentExtension(pi: ExtensionAPI): void {
         };
 
         const results = await mapWithConcurrencyLimit(tasks, tasks.length, async (t, index) => {
-          const parallelResolvedModel = resolveModelFn(t.agent, modelOverride);
+          const parallelResolved = resolveModelForAgent(t.agent, t.model ?? callModel);
           const result = await runSingleAgent(
             ctx.cwd,
             agents,
@@ -759,11 +839,7 @@ export default function subagentExtension(pi: ExtensionAPI): void {
             registry,
             gate,
             runId,
-            buildRunOptions(
-              parallelResolvedModel,
-              await resolveForkSessionFile(t.agent, runId, index),
-              resolveContextWindowLocal(parallelResolvedModel),
-            ),
+            buildRunOptions(parallelResolved, await resolveForkSessionFile(t.agent, runId, index)),
           );
           allResults[index] = result;
           emitParallelUpdate();
@@ -810,7 +886,7 @@ export default function subagentExtension(pi: ExtensionAPI): void {
             details: makeDetails("parallel")([]),
           };
 
-        const { results } = await runParallelTasks(effectiveTasks, params.model, resolveModelForAgent);
+        const { results } = await runParallelTasks(effectiveTasks, params.model);
 
         return buildParallelSummary(results, makeDetails);
       }
@@ -829,12 +905,12 @@ export default function subagentExtension(pi: ExtensionAPI): void {
             { agent: singleAgentName, task: singleAgentTask, cwd: params.cwd },
             { agent: forked.agent, task: forked.task, cwd: forked.cwd },
           ];
-          const { results } = await runParallelTasks(parallelTasks, params.model, resolveModelForAgent);
+          const { results } = await runParallelTasks(parallelTasks, params.model);
 
           return buildParallelSummary(results, makeDetails);
         }
 
-        const singleResolvedModel = resolveModelForAgent(singleAgentName, params.model);
+        const singleResolved = resolveModelForAgent(singleAgentName, params.model);
 
         const result = await runSingleAgent(
           ctx.cwd,
@@ -849,11 +925,7 @@ export default function subagentExtension(pi: ExtensionAPI): void {
           registry,
           gate,
           runId,
-          buildRunOptions(
-            singleResolvedModel,
-            await resolveForkSessionFile(singleAgentName, runId, NO_STEP),
-            resolveContextWindowLocal(singleResolvedModel),
-          ),
+          buildRunOptions(singleResolved, await resolveForkSessionFile(singleAgentName, runId, NO_STEP)),
         );
 
         const stableDetails = {
@@ -915,13 +987,20 @@ export default function subagentExtension(pi: ExtensionAPI): void {
   // bundled + user + project agents).
   pi.registerTool(subagentTool);
 
-  // Re-register in session_start so the description picks up integration
-  // agents added by other extensions via the:ready API. Idempotent: only
-  // re-registers when the agent list actually changed.
-  const refreshToolDescription = (injected: AgentDiscoveryResult | undefined): void => {
-    const next = buildDescription(injected);
-    if (next === subagentTool.description) return;
-    subagentTool.description = next;
+  // Re-register at the refresh points (session_start, after :ready so integration agents are
+  // listed; and session_compact) — the only moments the description and schema may change, so
+  // the prompt prefix stays byte-stable in between (settings edits mid-session change runtime
+  // behavior immediately but reach the description only here). Idempotent: re-registers only
+  // when the description or the schema variant actually changed.
+  const refreshTool = (injected: AgentDiscoveryResult | undefined, ctx: ModelContext): void => {
+    const withModel = getSubagentSettings().modelOverride !== "off";
+    const models = allowedModelsFor(ctx, availableModelRefs(ctx));
+    allowedModelsSnapshot = { models };
+    const description = buildDescription(injected, withModel ? models : NO_SELECTABLE_MODELS);
+    const parameters = subagentParamsFor(withModel);
+    if (description === subagentTool.description && parameters === subagentTool.parameters) return;
+    subagentTool.description = description;
+    subagentTool.parameters = parameters;
     pi.registerTool(subagentTool);
   };
 
@@ -950,7 +1029,7 @@ export default function subagentExtension(pi: ExtensionAPI): void {
   // Always defer:ready to session_start вЂ” ensures all consumers have registered listeners.
   // Clear hook arrays unconditionally (no-op on first load, clears stale hooks on reload).
   _state.unsubs.push(
-    safeOn(pi, "session_start", () => {
+    safeOn(pi, "session_start", (_event, ctx) => {
       _promptTransformers.length = 0;
       _modelResolvers.length = 0;
       invalidateSubagentConfig();
@@ -969,7 +1048,7 @@ export default function subagentExtension(pi: ExtensionAPI): void {
       // their agents via the:ready API (addAgentsPaths runs synchronously in
       // the:ready listeners, so _agentsPaths is populated by the time emit
       // returns). Must run AFTER emit.
-      refreshToolDescription(discovery);
+      refreshTool(discovery, (ctx ?? {}) as ModelContext);
       // Extension-provided name-collision hard-stop (top-level: not gated on CHILD_AGENT). Detects
       // agent names defined by ≥2 distinct extensions with no user/project override.
       // stderr is required — without it pi would exit during startup with the cause only in the
@@ -983,6 +1062,14 @@ export default function subagentExtension(pi: ExtensionAPI): void {
       // function — the top-level interactive session is never self-restricted). Pass this
       // module's injected loader so there is ONE config-loader seam in the process.
       enforceChildToolPolicy(pi, discovery, globalSettingsDir, _loadSubagentConfig, resolveToolPolicy);
+    }),
+  );
+
+  // Compaction already invalidates the prompt cache, so it is a free refresh point for the
+  // description (agent list + selectable models) and the schema variant.
+  _state.unsubs.push(
+    safeOn(pi, "session_compact", (_event, ctx) => {
+      refreshTool(NO_DISCOVERY_INJECTION, (ctx ?? {}) as ModelContext);
     }),
   );
 

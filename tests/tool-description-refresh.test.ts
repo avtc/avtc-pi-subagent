@@ -22,7 +22,8 @@ import { join } from "node:path";
 import type { ExtensionAPI, ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { _resetAgentsPaths, addAgentsPaths } from "../src/agents.js";
-import subagentExtension, { _resetAllTestHooks } from "../src/extension.js";
+import subagentExtension, { _resetAllTestHooks, _setLoadSubagentModelConfig } from "../src/extension.js";
+import { injectEmptyModelConfig, setTestSettings } from "./test-helpers.js";
 
 describe("tool description refreshed in session_start includes integration agents", () => {
   let tempDir: string;
@@ -30,6 +31,8 @@ describe("tool description refreshed in session_start includes integration agent
   beforeEach(() => {
     _resetAllTestHooks();
     _resetAgentsPaths();
+    setTestSettings(null);
+    injectEmptyModelConfig();
     tempDir = mkdtempSync(join(tmpdir(), "pi-subagent-desc-"));
   });
 
@@ -145,5 +148,143 @@ describe("tool description refreshed in session_start includes integration agent
     emitter.emit("session_start");
     const lastAfterSecond = registrations[registrations.length - 1].description;
     expect(lastAfterSecond).toContain("late-agent");
+  });
+});
+
+describe("selectable models + schema variant are frozen between refresh points", () => {
+  beforeEach(() => {
+    _resetAllTestHooks();
+    _resetAgentsPaths();
+    injectEmptyModelConfig();
+  });
+
+  afterEach(() => {
+    _resetAllTestHooks();
+    _resetAgentsPaths();
+  });
+
+  const registerExtension = (): { registrations: ToolDefinition[]; emitter: EventEmitter } => {
+    const emitter = new EventEmitter();
+    const events = new EventEmitter();
+    const registrations: ToolDefinition[] = [];
+    subagentExtension({
+      on: ((event: string, handler: (...args: unknown[]) => unknown) => {
+        emitter.on(event, handler);
+        return () => emitter.off(event, handler);
+      }) as ExtensionAPI["on"],
+      events: {
+        on: ((channel: string, handler: (data: unknown) => void) => {
+          events.on(channel, handler);
+          return () => events.off(channel, handler);
+        }) as ExtensionAPI["events"]["on"],
+        emit: ((channel: string, data: unknown) => events.emit(channel, data)) as ExtensionAPI["events"]["emit"],
+      },
+      registerTool: (tool: ToolDefinition) => {
+        registrations.push(tool);
+      },
+      registerCommand: vi.fn(),
+      appendEntry: vi.fn(),
+      getSessionName: vi.fn(() => "models-freeze-session"),
+    } as unknown as ExtensionAPI);
+    return { registrations, emitter };
+  };
+
+  const AVAILABLE = [
+    { provider: "zai", id: "glm-5" },
+    { provider: "local", id: "qwen" },
+  ];
+
+  /** A session context whose scoped models (pi's enabledModels) are `scoped`. */
+  const ctxWith = (scoped: Array<{ provider: string; id: string }>) => ({
+    modelRegistry: { getAvailable: () => AVAILABLE },
+    scopedModels: scoped.map((model) => ({ model })),
+  });
+
+  const last = (registrations: ToolDefinition[]) => registrations[registrations.length - 1];
+
+  /** Top-level and per-item property names of a registered parameter schema. */
+  const schemaFields = (tool: ToolDefinition) => {
+    const props = (tool.parameters as { properties: Record<string, { items?: { properties: object } }> }).properties;
+    return {
+      call: Object.keys(props),
+      task: Object.keys(props.tasks.items?.properties ?? {}),
+      chain: Object.keys(props.chain.items?.properties ?? {}),
+    };
+  };
+
+  it("lists pi's enabled models in the description at session_start", () => {
+    setTestSettings(null);
+    const { registrations, emitter } = registerExtension();
+    emitter.emit("session_start", { type: "session_start", reason: "startup" }, ctxWith(AVAILABLE));
+    expect(last(registrations).description).toContain("Models you may pass in `model`: zai/glm-5, local/qwen.");
+  });
+
+  it("the agent-selectable-models key wins over enabled models", () => {
+    setTestSettings(null);
+    _setLoadSubagentModelConfig(() => ({
+      "subagent-models": {},
+      "default-model": null,
+      "agent-selectable-models": ["local/*"],
+    }));
+    const { registrations, emitter } = registerExtension();
+    emitter.emit("session_start", { type: "session_start", reason: "startup" }, ctxWith(AVAILABLE));
+    expect(last(registrations).description).toContain("Models you may pass in `model`: local/qwen.");
+  });
+
+  it("omits the models sentence when there is no list", () => {
+    setTestSettings(null);
+    const { registrations, emitter } = registerExtension();
+    emitter.emit("session_start", { type: "session_start", reason: "startup" }, ctxWith([]));
+    expect(last(registrations).description).not.toContain("Models you may pass");
+  });
+
+  it("override off: registers the schema without model fields and no models sentence", () => {
+    setTestSettings({ modelOverride: "off" });
+    const { registrations, emitter } = registerExtension();
+    emitter.emit("session_start", { type: "session_start", reason: "startup" }, ctxWith(AVAILABLE));
+    const tool = last(registrations);
+    expect(tool.description).not.toContain("Models you may pass");
+    const fields = schemaFields(tool);
+    expect(fields.call).not.toContain("model");
+    expect(fields.task).not.toContain("model");
+    expect(fields.chain).not.toContain("model");
+  });
+
+  it("override on: the schema offers call-level and per-item model fields", () => {
+    setTestSettings(null);
+    const { registrations, emitter } = registerExtension();
+    emitter.emit("session_start", { type: "session_start", reason: "startup" }, ctxWith(AVAILABLE));
+    const fields = schemaFields(last(registrations));
+    expect(fields.call).toContain("model");
+    expect(fields.task).toContain("model");
+    expect(fields.chain).toContain("model");
+  });
+
+  it("settings edits mid-session reach the description and schema only at the next compaction", () => {
+    const settings = setTestSettings(null);
+    const { registrations, emitter } = registerExtension();
+    emitter.emit("session_start", { type: "session_start", reason: "startup" }, ctxWith(AVAILABLE));
+    const countAfterStart = registrations.length;
+
+    settings.modelOverride = "off";
+    expect(registrations).toHaveLength(countAfterStart); // nothing re-registered yet
+
+    emitter.emit("session_compact", { type: "session_compact", reason: "threshold" }, ctxWith(AVAILABLE));
+    expect(registrations).toHaveLength(countAfterStart + 1);
+    expect(schemaFields(last(registrations)).call).not.toContain("model");
+  });
+
+  it("compaction picks up a changed enabled-models list, and skips re-registration when nothing changed", () => {
+    setTestSettings(null);
+    const { registrations, emitter } = registerExtension();
+    emitter.emit("session_start", { type: "session_start", reason: "startup" }, ctxWith(AVAILABLE));
+    const countAfterStart = registrations.length;
+
+    emitter.emit("session_compact", { type: "session_compact", reason: "threshold" }, ctxWith(AVAILABLE));
+    expect(registrations).toHaveLength(countAfterStart);
+
+    emitter.emit("session_compact", { type: "session_compact", reason: "threshold" }, ctxWith([AVAILABLE[1]]));
+    expect(registrations).toHaveLength(countAfterStart + 1);
+    expect(last(registrations).description).toContain("Models you may pass in `model`: local/qwen.");
   });
 });

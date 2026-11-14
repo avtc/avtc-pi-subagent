@@ -23,7 +23,9 @@ import {
   resolveModelLayered,
   resolveSubagentModel,
 } from "../src/model-resolution.js";
+import type { ModelOverrideMode } from "../src/schema.js";
 import type { SubagentModelConfig } from "../src/subagent-config.js";
+import type { SubagentDetails } from "../src/types.js";
 import {
   createFakeProcess,
   EXIT_CODE_SUCCESS,
@@ -60,18 +62,27 @@ const cfg = makeSubagentConfig;
 /** No explicit model override */
 const NO_EXPLICIT_MODEL: string | null = null;
 
+/** No agent-requested model (the hook/config path under test). */
+const NO_REQUESTED_MODEL: string | undefined = undefined;
+
+/** Layered resolution with no agent request and no hooks — returns the resolved model only. */
+function resolveLayered(agentName: string, c: SubagentModelConfig): string | undefined {
+  return resolveModelLayered(agentName, NO_REQUESTED_MODEL, c, [], "config-first", (m) => ({ status: "ok", model: m }))
+    .model;
+}
+
 describe("cross-repo integration smoke check", () => {
   describe("STANDALONE: subagent-models glob pin routes with no hook registered", () => {
     it("routes a glob-pinned agent to its model with no hooks registered", () => {
       // No hook registered (empty array).
       const c = cfg({ "plan-reviewer": "test-provider/model-b", "*": "fallback/x" }, "default/d");
-      expect(resolveModelLayered("plan-reviewer", undefined, c, [])).toBe("test-provider/model-b");
+      expect(resolveLayered("plan-reviewer", c)).toBe("test-provider/model-b");
       // And a non-exact agent still matches the bare glob.
-      expect(resolveModelLayered("some-other-agent", undefined, c, [])).toBe("fallback/x");
+      expect(resolveLayered("some-other-agent", c)).toBe("fallback/x");
     });
 
     it("with no config AND no hooks, falls all the way through to Phase 4 (undefined)", () => {
-      expect(resolveModelLayered("any-agent", undefined, cfg({}, null), [])).toBeUndefined();
+      expect(resolveLayered("any-agent", cfg({}, null))).toBeUndefined();
     });
   });
 
@@ -114,6 +125,15 @@ describe("cross-repo integration smoke check", () => {
 const spawnMock = vi.fn();
 const discoverAgentsMock = vi.fn();
 
+/** Models the fake registry reports as available. */
+const AVAILABLE_MODELS = [
+  { provider: "explicit", id: "x" },
+  { provider: "test-provider", id: "model-b" },
+];
+
+/** Override mode where the user's subagent-models config wins over the agent's request. */
+const CONFIG_FIRST: ModelOverrideMode = "config-first";
+
 function registerTool(): { tool: ToolDefinition; ctx: ExtensionCommandContext & ExtensionToolContext } {
   let tool: ToolDefinition | undefined;
   subagentExtension({
@@ -137,6 +157,10 @@ function registerTool(): { tool: ToolDefinition; ctx: ExtensionCommandContext & 
       // static, so fork mode works end-to-end; non-fork tests only call the
       // instance methods and are unaffected.
       sessionManager: new MockSessionManager(),
+      // Models with configured auth: an agent-requested model is accepted only when it is here
+      // (no allowed list is configured — no `agent-selectable-models`, no scoped models).
+      modelRegistry: { getAvailable: () => AVAILABLE_MODELS, find: () => undefined },
+      scopedModels: [],
     } as unknown as ExtensionCommandContext & ExtensionToolContext,
   };
 }
@@ -159,6 +183,7 @@ const AGENTS = {
 async function dispatchAndCaptureModel(
   injectedConfig: SubagentModelConfig,
   explicitModel: string | null,
+  mode: ModelOverrideMode,
 ): Promise<string | undefined> {
   const proc = createFakeProcess();
   spawnMock.mockReturnValue(proc);
@@ -166,7 +191,7 @@ async function dispatchAndCaptureModel(
   _setSpawn(spawnMock);
   _setDiscoverAgents(discoverAgentsMock);
   _setLoadSubagentModelConfig(() => injectedConfig);
-  setTestSettings(null);
+  setTestSettings({ modelOverride: mode });
   const { tool, ctx } = registerTool();
 
   const resultPromise = tool.execute(
@@ -208,6 +233,9 @@ async function dispatchAndCaptureModel(
  * (in spawn order). Used to verify parallel/chain suffixing routes each item's
  * model independently through the real closure.
  */
+/** The result of the most recent dispatchParamsAndCaptureModels call (for detail assertions). */
+let lastDispatchResult: { details?: SubagentDetails } | undefined;
+
 async function dispatchParamsAndCaptureModels(
   injectedConfig: SubagentModelConfig,
   params: Record<string, unknown>,
@@ -270,7 +298,7 @@ async function dispatchParamsAndCaptureModels(
       (p as unknown as { _closed?: boolean })._closed = true;
     }
   }
-  await resultPromise;
+  lastDispatchResult = (await resultPromise) as { details?: SubagentDetails };
 
   // Collect --model from every spawn call (spawn order = item order).
   return spawnMock.mock.calls.map((call) => {
@@ -310,26 +338,44 @@ describe("END-TO-END dispatch: resolved model lands on spawn --model argv", () =
   it("standalone glob pin (no hooks) → spawn argv carries the pinned --model", async () => {
     // Config pins 'worker' to a specific model; no hooks (no host hook registered).
     const c = cfg({ worker: "test-provider/model-b" }, NO_DEFAULT_MODEL);
-    expect(await dispatchAndCaptureModel(c, NO_EXPLICIT_MODEL)).toBe("test-provider/model-b");
+    expect(await dispatchAndCaptureModel(c, NO_EXPLICIT_MODEL, CONFIG_FIRST)).toBe("test-provider/model-b");
   });
 
   it("no config + no hooks → spawn argv has NO --model (falls through to frontmatter/parent, handled by pi core)", async () => {
     // Nothing configured: effectiveModel = undefined → no --model arg pushed.
     const c = cfg({}, NO_DEFAULT_MODEL);
-    expect(await dispatchAndCaptureModel(c, NO_EXPLICIT_MODEL)).toBeUndefined();
+    expect(await dispatchAndCaptureModel(c, NO_EXPLICIT_MODEL, CONFIG_FIRST)).toBeUndefined();
   });
 
-  it("Phase 0: explicit --model param beats a Phase 1 pin → spawn argv carries the explicit model", async () => {
-    // Config pins 'worker' to glm-5, but the caller passes an explicit model param,
-    // which short-circuits at Phase 0 (highest priority).
+  it("agent-first: an allowed explicit model param beats a subagent-models pin", async () => {
     const c = cfg({ worker: "test-provider/model-b" }, NO_DEFAULT_MODEL);
-    expect(await dispatchAndCaptureModel(c, "explicit/x")).toBe("explicit/x");
+    expect(await dispatchAndCaptureModel(c, "explicit/x", "agent-first")).toBe("explicit/x");
+  });
+
+  it("config-first: a subagent-models pin beats the explicit model param", async () => {
+    const c = cfg({ worker: "test-provider/model-b" }, NO_DEFAULT_MODEL);
+    expect(await dispatchAndCaptureModel(c, "explicit/x", CONFIG_FIRST)).toBe("test-provider/model-b");
+  });
+
+  it("config-first: with no pin, the explicit model param beats default-model", async () => {
+    const c = cfg({}, "default/d");
+    expect(await dispatchAndCaptureModel(c, "explicit/x", CONFIG_FIRST)).toBe("explicit/x");
+  });
+
+  it("off: the explicit model param is ignored", async () => {
+    const c = cfg({}, "default/d");
+    expect(await dispatchAndCaptureModel(c, "explicit/x", "off")).toBe("default/d");
+  });
+
+  it("an explicit model the registry does not know falls back instead of failing", async () => {
+    const c = cfg({}, "default/d");
+    expect(await dispatchAndCaptureModel(c, "unknown/model", "agent-first")).toBe("default/d");
   });
 
   it("Phase 3: default-model applies when no pin and no hooks → spawn argv carries the default", async () => {
     // No pin for 'worker', no hooks → Phase 3 default-model is the effective model.
     const c = cfg({ "other-agent": "a/1" }, "default/d");
-    expect(await dispatchAndCaptureModel(c, NO_EXPLICIT_MODEL)).toBe("default/d");
+    expect(await dispatchAndCaptureModel(c, NO_EXPLICIT_MODEL, CONFIG_FIRST)).toBe("default/d");
   });
 
   it("fork mode: -fork name reaches the real closure and *-fork glob wins by specificity → spawn argv carries the *-fork model", async () => {
@@ -341,7 +387,7 @@ describe("END-TO-END dispatch: resolved model lands on spawn --model argv", () =
     // chain, end-to-end through the real closure — not a fork.ts unit test.
     process.env.PI_SUBAGENT_FORK_MODE = "fork";
     const c = cfg({ "*": "generic/x", "*-fork": "fork/y" }, NO_DEFAULT_MODEL);
-    expect(await dispatchAndCaptureModel(c, NO_EXPLICIT_MODEL)).toBe("fork/y");
+    expect(await dispatchAndCaptureModel(c, NO_EXPLICIT_MODEL, CONFIG_FIRST)).toBe("fork/y");
   });
 
   it("Phase 2: registered addModelResolver hook model lands on spawn argv (when no Phase 1 pin)", async () => {
@@ -352,7 +398,7 @@ describe("END-TO-END dispatch: resolved model lands on spawn --model argv", () =
     const hookModel = "hook/stage-model";
     _modelResolvers.push(() => hookModel);
     const c = cfg({ "other-agent": "a/1" }, NO_DEFAULT_MODEL); // no pin, no default
-    expect(await dispatchAndCaptureModel(c, NO_EXPLICIT_MODEL)).toBe(hookModel);
+    expect(await dispatchAndCaptureModel(c, NO_EXPLICIT_MODEL, CONFIG_FIRST)).toBe(hookModel);
   });
 
   it("PARALLEL fork mode suffixes every task → each *-fork glob match reaches its spawn argv", async () => {
@@ -386,6 +432,40 @@ describe("END-TO-END dispatch: resolved model lands on spawn --model argv", () =
       ],
     });
     expect(models).toEqual(["chain-fork/m", "chain-fork/m"]);
+  });
+
+  it("PARALLEL: an item-level model overrides the call-level model for that task only", async () => {
+    const models = await dispatchParamsAndCaptureModels(cfg({}, NO_DEFAULT_MODEL), {
+      model: "test-provider/model-b",
+      tasks: [
+        { agent: "worker", task: "t1", model: "explicit/x" },
+        { agent: "worker", task: "t2" },
+      ],
+    });
+    expect(models).toEqual(["explicit/x", "test-provider/model-b"]);
+  });
+
+  it("CHAIN: an item-level model applies to its own step", async () => {
+    const models = await dispatchParamsAndCaptureModels(cfg({}, "default/d"), {
+      chain: [
+        { agent: "worker", task: "step1", model: "explicit/x" },
+        { agent: "worker", task: "step2" },
+      ],
+    });
+    expect(models).toEqual(["explicit/x", "default/d"]);
+  });
+
+  it("an ignored request is reported on the result with its reason", async () => {
+    const models = await dispatchParamsAndCaptureModels(cfg({ worker: "test-provider/model-b" }, NO_DEFAULT_MODEL), {
+      tasks: [
+        { agent: "worker", task: "t1", model: "explicit/x" },
+        { agent: "worker", task: "t2", model: "nope/missing" },
+      ],
+    });
+    // Default mode (agent-first): the known request wins over the pin; the unknown one falls back.
+    expect(models).toEqual(["explicit/x", "test-provider/model-b"]);
+    const results = lastDispatchResult?.details?.results ?? [];
+    expect(results.map((r) => r.modelIgnored)).toEqual([undefined, { requested: "nope/missing", reason: "unknown" }]);
   });
 });
 

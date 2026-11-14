@@ -541,4 +541,40 @@ describe("subagent-config: tool-policy + agent-control keys", () => {
     const { errors } = loadSubagentConfig(globalDir, projectDir);
     expect(errors.some((e) => e.includes("disabled-agents"))).toBe(true);
   });
+
+  // --- agent-selectable-models (present-wins) ---
+  it("agent-selectable-models: absent in both files stays absent", () => {
+    writeGlobal({ "default-model": "a/1" });
+    const { config, errors } = loadSubagentConfig(globalDir, projectDir);
+    expect(errors).toEqual([]);
+    expect(config["agent-selectable-models"]).toBeUndefined();
+  });
+
+  it("agent-selectable-models: global-only value is used", () => {
+    writeGlobal({ "agent-selectable-models": ["a/1", "b/*"] });
+    const { config, errors } = loadSubagentConfig(globalDir, projectDir);
+    expect(errors).toEqual([]);
+    expect(config["agent-selectable-models"]).toEqual(["a/1", "b/*"]);
+  });
+
+  it("agent-selectable-models: project replaces global (no union)", () => {
+    writeGlobal({ "agent-selectable-models": ["a/1", "b/2"] });
+    writeProject({ "agent-selectable-models": ["c/3"] });
+    const { config } = loadSubagentConfig(globalDir, projectDir);
+    expect(config["agent-selectable-models"]).toEqual(["c/3"]);
+  });
+
+  it("agent-selectable-models: a present empty project list wins over the global list", () => {
+    writeGlobal({ "agent-selectable-models": ["a/1"] });
+    writeProject({ "agent-selectable-models": [] });
+    const { config } = loadSubagentConfig(globalDir, projectDir);
+    expect(config["agent-selectable-models"]).toEqual([]);
+  });
+
+  it("agent-selectable-models: a non-string-array is an error and is dropped", () => {
+    writeGlobal({ "agent-selectable-models": "a/1" });
+    const { config, errors } = loadSubagentConfig(globalDir, projectDir);
+    expect(errors.some((e) => e.includes("agent-selectable-models"))).toBe(true);
+    expect(config["agent-selectable-models"]).toBeUndefined();
+  });
 });

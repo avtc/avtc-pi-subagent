@@ -5,6 +5,8 @@
  * Core types for pi-subagent.
  */
 
+import type { IgnoredModelRequest } from "./model-resolution.js";
+
 /** Options for the subagent extension factory. */
 /** Transform agent system prompt before execution (template substitution, fork context injection). */
 export type PromptTransformer = (
@@ -70,6 +72,8 @@ export interface SingleResult {
   stderr: string;
   usage: UsageStats;
   model?: string;
+  /** Agent-requested model that resolution did not use, and why. */
+  modelIgnored?: IgnoredModelRequest;
   stopReason?: string;
   errorMessage?: string;
   step?: number;

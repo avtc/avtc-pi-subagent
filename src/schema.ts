@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: 2026 avtc <tarasenkov@gmail.com>
 
 /**
- * Subagent settings schema (5 fields), rendered via /subagent:settings command.
+ * Subagent settings schema, rendered via /subagent:settings command.
  */
 
 import type { SettingsSchema } from "avtc-pi-settings-ui";
@@ -14,7 +14,13 @@ export interface SubagentSettings {
   subagentConcurrency: number | null; // null = Infinite
   maxSubagentDepth: number;
   spawnMode: "json" | "rpc"; // how subagent child processes run
+  modelOverride: ModelOverrideMode; // whether / with what precedence the calling agent may choose a model
+  backgroundSubagents: boolean; // root-session calls return immediately; reports arrive as follow-ups
 }
+
+/** Precedence of an agent-requested subagent model: ignored, below the user's `subagent-models`
+ *  config, or above everything. */
+export type ModelOverrideMode = "off" | "config-first" | "agent-first";
 
 /** Env var name for cross-process settings propagation. */
 export const SUBAGENT_SETTINGS_ENV_VAR = "PI_SETTINGS_SUBAGENT";
@@ -104,11 +110,40 @@ export const SUBAGENT_SCHEMA: SettingsSchema = {
         ["RPC", "rpc"],
       ],
     },
+    {
+      id: "modelOverride",
+      label: "Agent model override",
+      description:
+        "Whether the calling agent may choose a subagent's model. Off ignores the agent's choice; User config first lets subagent-models win over the agent; Agent first lets the agent's choice win over everything.",
+      type: "string",
+      defaultValue: "agent-first",
+      presets: [
+        ["Off", "off"],
+        ["User config first", "config-first"],
+        ["Agent first", "agent-first"],
+      ],
+    },
+    {
+      id: "backgroundSubagents",
+      label: "Background subagents",
+      description:
+        "Run subagent calls from the main session in the background. Each call returns immediately and its report arrives as a follow-up message.",
+      type: "boolean",
+      defaultValue: true,
+    },
   ],
   tabs: [
     {
       label: "Subagents",
-      settingIds: ["subagentTimeoutMs", "inactivityTimeoutMs", "subagentConcurrency", "maxSubagentDepth", "spawnMode"],
+      settingIds: [
+        "subagentTimeoutMs",
+        "inactivityTimeoutMs",
+        "subagentConcurrency",
+        "maxSubagentDepth",
+        "spawnMode",
+        "modelOverride",
+        "backgroundSubagents",
+      ],
     },
   ],
   ...settingsFilePaths("avtc-pi-subagent"),
