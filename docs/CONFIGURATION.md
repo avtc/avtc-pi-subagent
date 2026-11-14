@@ -170,7 +170,29 @@ More specific glob wins `reviewer-*-fork` beats `reviewer-*`.
 
 ### Global and project merge
 
-`subagent-models` merges per key: project overrides global for a matching key. When both files specify an array for the same key, the project array replaces the global array (no concatenation). `default-model` uses present-wins: project wins if defined, otherwise global.
+`subagent-models` merges per key: project overrides global for a matching key. When both files specify an array for the same key, the project array replaces the global array (no concatenation). `default-model` uses present-wins: project wins if defined, otherwise global. `agent-selectable-models` is present-wins too: a project list replaces the global one.
+
+### Models the agent may choose
+
+When **Agent model override** is not `Off`, the calling agent may pass `model` for a whole call or per `tasks[]` / `chain[]` item. The models it may choose come from, in order:
+
+1. `agent-selectable-models` — `provider/id` literals or `*` globs, matched against the models with configured auth. An empty list means no model is selectable.
+2. pi's `enabledModels` (the `/scoped-models` set).
+3. Otherwise any model with configured auth.
+
+The list is shown in the tool description and refreshed at session start and after compaction. A requested model outside the list, or an unknown one, is not an error: the subagent runs with the model it would have used without the request, and the result names the model actually used and why the request was ignored.
+
+```json
+{ "avtc-pi-subagent": { "agent-selectable-models": ["zai-proxy/*", "local-server/hy3"] } }
+```
+
+### Precedence
+
+| Agent model override | Order |
+|---|---|
+| Agent first (default) | agent's `model` → `subagent-models` → extension resolvers → `default-model` → agent frontmatter `model` → parent session model |
+| User config first | `subagent-models` → agent's `model` → extension resolvers → `default-model` → frontmatter → parent |
+| Off | `subagent-models` → extension resolvers → `default-model` → frontmatter → parent |
 
 ## Settings UI
 
@@ -183,6 +205,8 @@ Edit these via `/subagent:settings` (stored in `avtc-pi-subagent-settings.json`)
 | Concurrency | 6 | Max parallel subagents. `Infinite` = no limit. |
 | Max nesting depth | 3 | Max depth of nested subagent calls. |
 | Spawn mode | RPC | How subagent child processes run: `JSON` (single-shot) or `RPC` (long-lived; keeps a subagent going through compaction on long tasks). See [Spawn mode](../README.md#spawn-mode). |
+| Agent model override | Agent first | Whether the calling agent may choose a subagent's model and whether its choice or `subagent-models` wins: `Off`, `User config first`, `Agent first`. See [Model overrides](#model-overrides). |
+| Background subagents | On | Main-session subagent calls return immediately; one report per call arrives as a follow-up message. See [Background subagents](../README.md#background-subagents). |
 
 ## Environment variables
 

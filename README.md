@@ -10,13 +10,16 @@ A subagent tool supporting context compaction and nested subagents — user-cust
 - **Three dispatch modes** — single, parallel (concurrent), chain (sequential with `{previous}` hand-off).
 - **Overridable `cwd`** — dispatch a subagent into a specific directory (e.g. a feature worktree) instead of the main repo.
 - **Fork mode** — fork a subagent from the parent's session to reuse its prompt cache (see [Fork mode](#fork-mode)).
-- **Model routing** — per-call override, per-agent config by name or glob with round-robin rotation, and pluggable resolvers (see [CONFIGURATION.md](docs/CONFIGURATION.md)).
+- **Model routing** — per-call override (per call or per task, with a user-controlled precedence and an optional list of models the agent may choose), per-agent config by name or glob with round-robin rotation, and pluggable resolvers (see [CONFIGURATION.md](docs/CONFIGURATION.md)).
 - **Skills** — agents declare `skills:` in frontmatter; resolved and injected at dispatch; extra skill paths registerable.
 - **Tool policy** — control which tools each subagent can use, per agent or by glob: add, block, or whitelist tools, with reusable named tool sets and `$all` (see [CONFIGURATION.md](docs/CONFIGURATION.md)).
 - **Agent visibility** — hide agents from announcements or disable them entirely via config globs (`hidden-agents`, `disabled-agents`).
 - **Concurrency & timeouts** — parallel limit, subagent timeout, inactivity timeout, and a nesting-depth cap to bound recursion.
 - **Orphan-safe** — subagents self-terminate if the parent process dies.
 - **Extensible** — other extensions integrate via the `pi-subagent:ready` event (model resolvers, prompt transformers, agent/skill paths).
+- **Background subagents** — in the main session every subagent call returns at once; one report per call arrives as a follow-up message when all its subagents finish (see [Background subagents](#background-subagents)).
+- **Subagent control** — the agent lists, steers (RPC), stops, and continues its subagents with `subagent_control`; a finished or stopped subagent resumes its own session.
+- **Subagents panel** — `alt+s` or `/subagents`: the session's subagents with live progress or the full transcript, steering and stopping; a widget above the editor counts running and queued subagents.
 
 ## Installation
 
@@ -46,9 +49,19 @@ Controls how subagent child processes run. Set via the `/subagent:settings` **Sp
 - **RPC** — each subagent runs as a long-lived process that the parent talks to over a request/response protocol. A long-running subagent that compacts its own context keeps going on its own (and the parent can recover it if compaction is cancelled), so long tasks run without stalling or aborting as the conversation grows. This is the default.
 
 
+## Background subagents
+
+With **Background subagents** on (the default), every subagent call from the main session runs in the background: the tool immediately returns the call id and each subagent's id, model, and session file, and the agent keeps working. When all subagents of a call are done, one report for that call arrives as a follow-up message and starts a turn if the agent is idle. The report carries each subagent's final answer; a stopped or failed subagent reports its status, the failure reason, and its session file.
+
+- `subagent_control` lets the agent `list` its subagents, `steer` a running one (RPC spawn mode), `stop` a subagent or a whole call, and `continue` a subagent — a running one receives a follow-up message, a finished or stopped one resumes its session.
+- `alt+s` or `/subagents` opens the subagents panel: the session's calls and subagents, a detail view with the live progress or the full transcript (`t`), steering (`s`), and stopping (`x` twice).
+- A widget above the editor shows how many subagents are running and queued.
+- Background subagents keep running across `/reload`; `/new`, `/resume`, fork, and quitting pi stop them.
+- Subagents run their own nested subagents in the foreground.
+
 ## Configuration
 
-- **Operational settings** (timeout, concurrency, depth, spawn mode) — edit via `/subagent:settings`.
+- **Operational settings** (concurrency, timeouts, max depth, spawn mode, agent model override, background subagents) — edit via `/subagent:settings`.
 - **Model overrides** (which model each subagent uses) — see [CONFIGURATION.md](docs/CONFIGURATION.md).
 - **Tool policy** (which tools each subagent can use: add / block / only, named sets, hide/disable agents) — see [CONFIGURATION.md](docs/CONFIGURATION.md).
 
@@ -61,12 +74,14 @@ Building an extension that integrates with subagents (model resolvers, prompt tr
 | Tool | Description |
 |---|---|
 | `subagent` | Delegate a task to a specialized agent (single / parallel / chain modes) |
+| `subagent_control` | List, steer, stop, or continue the session's subagents (main session only) |
 
 ## Commands
 
 | Command | Description |
 |---|---|
-| `/subagent:settings` | Open the settings UI (concurrency, timeouts, max depth, spawn mode) |
+| `/subagent:settings` | Open the settings UI (concurrency, timeouts, max depth, spawn mode, agent model override, background subagents) |
+| `/subagents` | Open the subagents panel (also `alt+s`) |
 
 ## Full suite
 
