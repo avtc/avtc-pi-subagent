@@ -119,8 +119,14 @@ async function stopRuns(call: SubagentCall, runs: SubagentRun[]): Promise<string
     run.stopRequested = true;
     run.handle?.stop();
   }
-  // A chain ends at its first stopped step; other calls end when no other run is still active.
-  const finalizes = call.mode === "chain" || runsOf(call).every((r) => stopping.has(r.id) || isTerminal(r));
+  // The call ends now when nothing else will run: for a chain, every step before the first
+  // stopped one is done (the steps after it are skipped); otherwise every other run is done.
+  const all = runsOf(call);
+  const firstStopped = all.findIndex((r) => stopping.has(r.id));
+  const finalizes =
+    call.mode === "chain"
+      ? all.slice(0, firstStopped).every(isTerminal)
+      : all.every((r) => stopping.has(r.id) || isTerminal(r));
   if (!call.background || !finalizes) return undefined;
   call.delivered = true;
   await call.finished;

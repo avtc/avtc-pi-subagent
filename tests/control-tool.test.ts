@@ -204,6 +204,26 @@ describe("subagent_control", () => {
       expect(h.procs).toHaveLength(1);
     });
 
+    it("stopping a later chain step answers at once; the chain ends after the current step", async () => {
+      setup({}, NO_STDIN);
+      await dispatch({
+        chain: [
+          { agent: "worker", task: "a" },
+          { agent: "reviewer", task: "b {previous}" },
+        ],
+      });
+      await waitForProcs(h.procs, 1);
+      expect(textOf(await ctl({ action: "stop", id: "s2" }))).toBe(
+        "Stopped s2. The report for call c1 arrives when its other subagents finish.",
+      );
+      finishChild(h.procs[0], "a done", EXIT_CODE_SUCCESS);
+      await settle();
+      expect(h.procs).toHaveLength(1); // the stopped step never started
+      expect(reports()).toHaveLength(1);
+      expect(reports()[0]).toContain("finished: chain stopped at step 2/2.");
+      expect(reports()[0]).toContain("=== s2 reviewer · stopped ===");
+    });
+
     it("a finished run cannot be stopped", async () => {
       setup({}, NO_STDIN);
       await dispatch({ agent: "worker", task: "a" });
