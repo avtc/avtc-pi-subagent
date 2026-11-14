@@ -19,7 +19,7 @@ A subagent tool supporting context compaction and nested subagents — user-cust
 - **Extensible** — other extensions integrate via the `pi-subagent:ready` event (model resolvers, prompt transformers, agent/skill paths).
 - **Background subagents** — in the main session every subagent call returns at once; one report per call arrives as a follow-up message when all its subagents finish (see [Background subagents](#background-subagents)).
 - **Subagent control** — the agent lists, steers (RPC), stops, and continues its subagents with `subagent_control`; a finished or stopped subagent resumes its own session.
-- **Subagents panel** — `alt+a` or `/subagents`: the session's subagents with live progress or the full transcript; steer, stop, continue a finished subagent, or forward its last message to the agent; a widget above the editor counts running and queued subagents.
+- **Subagents panel** — `alt+a` or `/subagents`: the session's subagents with live progress or the full transcript; steer, stop, continue a finished subagent, or forward its last message to the agent; a widget above the editor counts running, queued, and finished subagents.
 
 ## Installation
 
@@ -55,7 +55,7 @@ With **Background subagents** on (the default), every subagent call from the mai
 
 - `subagent_control` lets the agent `list` its subagents, `steer` a running one (RPC spawn mode), `stop` a subagent or a whole call, and `continue` a subagent — a running one receives a follow-up message, a finished or stopped one resumes its session.
 - `alt+a` or `/subagents` opens the subagents panel: running calls first, then finished ones (latest first); a detail view with the live progress or the full transcript (`t`), steering (`s`), stopping a subagent — or, on a call's header, the whole call (`x` twice), continuing a finished or stopped subagent (`c` — its report joins the chat without starting the agent's turn), and forwarding its last message to the agent (`r`).
-- A widget above the editor shows how many subagents are running and queued.
+- A widget above the editor shows how many subagents are running, queued, and finished; it stays (dim) while the session has subagents, as a reminder of `alt+a`.
 - Background subagents keep running across `/reload`; `/new`, `/resume`, fork, and quitting pi stop them. A resumed session lists its earlier subagents again, so they can still be inspected, continued, and forwarded.
 - Subagents run their own nested subagents in the foreground.
 
