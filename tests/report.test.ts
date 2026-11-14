@@ -50,6 +50,7 @@ function run(
     result: status === "skipped" ? undefined : result,
     handle: undefined,
     transcript: createTranscript(),
+    deliveredAnswer: undefined,
   };
 }
 

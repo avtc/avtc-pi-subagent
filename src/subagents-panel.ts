@@ -37,6 +37,7 @@ import {
   renderCompactAgentProgress,
   runElapsedMs,
 } from "./rendering.js";
+import { wasReported } from "./report.js";
 import {
   getRun,
   listCalls,
@@ -137,6 +138,8 @@ export class SubagentsPanel implements Component {
   private lastEntries: ListEntry[] = [];
   private following = true;
   private confirmStop: string | null = null;
+  /** The run whose already-sent report a second `r` sends again. */
+  private confirmReport: string | null = null;
   /** The open text input (steer / continue), with its submit hint. */
   private steerInput: Input | null = null;
   private flash: { text: string; until: number } | null = null;
@@ -288,19 +291,23 @@ export class SubagentsPanel implements Component {
     if (this.steerInput) {
       return [...this.steerInput.render(width), t.fg("dim", "enter send · esc cancel")];
     }
-    if (this.flash && Date.now() < this.flash.until) return [this.flash.text];
-    this.flash = null;
+    // A pending confirmation outranks a transient note.
+    if (this.confirmReport) {
+      return [t.fg("warning", `The report of ${this.confirmReport} was already sent — press r again to send it again`)];
+    }
     if (this.confirmStop) {
       const run = getRun(this.confirmStop);
       return [t.fg("warning", `Press x again to stop ${run?.agent ?? ""} ${this.confirmStop}`)];
     }
+    if (this.flash && Date.now() < this.flash.until) return [this.flash.text];
+    this.flash = null;
     if (this.view === "list") return [t.fg("dim", "↑↓ select · enter open · x stop · esc close")];
     const run = this.detailRun();
     const hints = [this.following ? "following" : "paused — end to follow", "↑↓ PgUp PgDn Home End scroll"];
     if (this.detailMode === "full") hints.push("ctrl+o expand", "t progress");
     else hints.push("t transcript");
     if (run && this.canSteer(run)) hints.push("s steer");
-    if (run && canContinue(run)) hints.push("c continue");
+    if (run && canContinue(run)) hints.push("c continue", "r report");
     if (run && !isTerminal(run)) hints.push("x stop");
     hints.push("esc back");
     return [t.fg("dim", hints.join(" · "))];
@@ -417,8 +424,10 @@ export class SubagentsPanel implements Component {
     }
     const pendingStop = this.confirmStop;
     this.confirmStop = null;
+    const pendingReport = this.confirmReport;
+    this.confirmReport = null;
     if (this.view === "list") this.handleListInput(data, pendingStop);
-    else this.handleDetailInput(data, pendingStop);
+    else this.handleDetailInput(data, pendingStop, pendingReport);
     this.tui.requestRender();
   }
 
@@ -446,7 +455,18 @@ export class SubagentsPanel implements Component {
     }
   }
 
-  private handleDetailInput(data: string, pendingStop: string | null): void {
+  /** Forward the run's last message to the agent; a report that already reached it needs a second `r`. */
+  private handleReportKey(run: SubagentRun, pendingReport: string | null): void {
+    if (wasReported(run) && pendingReport !== run.id) {
+      this.confirmReport = run.id;
+      return;
+    }
+    const failure = this.actions.forwardReport(run.id);
+    if (failure) this.note(this.theme.fg("error", `Could not send the report of ${run.id}: ${failure.error}`));
+    else this.note(this.theme.fg("success", "Report sent."));
+  }
+
+  private handleDetailInput(data: string, pendingStop: string | null, pendingReport: string | null): void {
     const run = this.detailRun();
     if (matchesKey(data, "escape") || !run) {
       this.view = "list";
@@ -466,6 +486,7 @@ export class SubagentsPanel implements Component {
     else if (matchesKey(data, "ctrl+o") && this.detailMode === "full") this.transcriptView.toggleExpanded();
     else if (matchesKey(data, "s") && this.canSteer(run)) this.startSteer(run);
     else if (matchesKey(data, "c") && canContinue(run)) this.startContinue(run);
+    else if (matchesKey(data, "r") && canContinue(run)) this.handleReportKey(run, pendingReport);
     else if (matchesKey(data, "x")) {
       this.confirmStop = pendingStop;
       this.handleStopKey(run.id);

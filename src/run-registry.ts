@@ -56,6 +56,8 @@ export interface SubagentRun {
   handle: RunHandle | undefined;
   /** The conversation as it streams (panel full view). */
   readonly transcript: Transcript;
+  /** The last message of this run that reached the agent (in a report or a tool result). */
+  deliveredAnswer: string | undefined;
 }
 
 /** One `subagent` tool call (or one `continue`) and the runs it drives. */
@@ -211,6 +213,7 @@ export function createRun(call: SubagentCall, init: NewRun): SubagentRun {
     result: undefined,
     handle: undefined,
     transcript: createTranscript(),
+    deliveredAnswer: undefined,
   };
   s.runs.set(run.id, run);
   call.runIds.push(run.id);

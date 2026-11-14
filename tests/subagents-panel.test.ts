@@ -7,6 +7,7 @@ import { initTheme } from "@earendil-works/pi-coding-agent";
 import { type TUI, type TuiMouseEvent, visibleWidth } from "@earendil-works/pi-tui";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { _resetAllTestHooks } from "../src/extension.js";
+import { renderReportMessage } from "../src/report-render.js";
 import { getRun } from "../src/run-registry.js";
 import type { SubagentSettings } from "../src/schema.js";
 import type { SubagentsPanel } from "../src/subagents-panel.js";
@@ -189,7 +190,7 @@ describe("subagents panel", () => {
     h.pi.sendMessage.mockClear();
     const session = getRun("s1")?.sessionFile;
     panel.handleInput(ENTER);
-    expect(screen()).toContain("t transcript · c continue · esc back");
+    expect(screen()).toContain("t transcript · c continue · r report · esc back");
     panel.handleInput("c");
     expect(screen()).toContain("Continue s1: ");
     for (const ch of "go on") panel.handleInput(ch);
@@ -205,6 +206,82 @@ describe("subagents panel", () => {
     const [message, options] = h.pi.sendMessage.mock.calls[0];
     expect(message.content[0].text).toContain("second answer");
     expect(options).toEqual({ deliverAs: "followUp", triggerTurn: false });
+  });
+
+  it("r forwards a stopped run's last message to the agent (starts its turn)", async () => {
+    await setup({}, NO_STDIN, { agent: "worker", task: "a" });
+    await waitForProcs(h.procs, 1);
+    emitChildEvents(h.procs[0], [
+      { type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "halfway there" }] } },
+    ]);
+    getRun("s1")?.handle?.stop();
+    h.procs[0].emit("close", 1);
+    await settle();
+    expect(getRun("s1")?.status).toBe("stopped");
+    h.pi.sendMessage.mockClear();
+    panel.handleInput(ENTER);
+    panel.handleInput("r"); // the call report carried no answer for a stopped run: sent right away
+    expect(screen()).toContain("Report sent.");
+    const [message, options] = h.pi.sendMessage.mock.calls[0];
+    expect(message.content[0].text).toBe(
+      [
+        "The user forwarded the report of subagent s1 from the subagents panel.",
+        "",
+        "=== s1 worker · stopped · (pi default) ===",
+        `session: ${getRun("s1")?.sessionFile}`,
+        "halfway there",
+      ].join("\n"),
+    );
+    expect(message.details).toMatchObject({ forwarded: true, runs: [{ id: "s1", finalAnswer: "halfway there" }] });
+    expect(options).toEqual({ deliverAs: "followUp", triggerTurn: true });
+  });
+
+  it("r on a report that already reached the agent asks first; a second r sends it again", async () => {
+    await setup({}, NO_STDIN, { agent: "worker", task: "a" });
+    await waitForProcs(h.procs, 1);
+    finishChild(h.procs[0], "the answer", EXIT_CODE_SUCCESS);
+    await settle();
+    h.pi.sendMessage.mockClear();
+    panel.handleInput(ENTER);
+    panel.handleInput("r");
+    expect(screen()).toContain("The report of s1 was already sent — press r again to send it again");
+    expect(h.pi.sendMessage).not.toHaveBeenCalled();
+    panel.handleInput("r");
+    expect(screen()).toContain("Report sent.");
+    expect(h.pi.sendMessage).toHaveBeenCalledTimes(1);
+    panel.handleInput("r"); // sent again just now: asks again
+    expect(screen()).toContain("press r again");
+    panel.handleInput("\x1b[B"); // any other key cancels
+    expect(screen()).not.toContain("press r again");
+    expect(h.pi.sendMessage).toHaveBeenCalledTimes(1);
+  });
+
+  it("a forwarded report renders with its own header", () => {
+    const container = renderReportMessage(
+      {
+        callId: "c1",
+        mode: "single",
+        outcome: "stopped",
+        forwarded: true,
+        runs: [
+          {
+            id: "s1",
+            agent: "worker",
+            status: "stopped",
+            model: "zai/glm-5",
+            usage: undefined,
+            elapsedMs: undefined,
+            finalAnswer: "halfway",
+            error: undefined,
+          },
+        ],
+      },
+      false,
+      mockTheme,
+    );
+    const text = container.render(WIDTH).join("\n");
+    expect(text).toContain("The user forwarded the report of subagent s1 from the subagents panel.");
+    expect(text).toContain("worker s1 · stopped");
   });
 
   it("a running run cannot be continued from the panel", async () => {

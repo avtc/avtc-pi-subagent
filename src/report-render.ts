@@ -60,13 +60,13 @@ function runRow(run: ReportRunSummary, theme: ThemeLike): string {
 export function renderReportMessage(details: ReportDetails, expanded: boolean, theme: ThemeLike): Container {
   const container = new Container();
   const allCompleted = details.runs.every((r) => r.status === "completed");
-  container.addChild(
-    new Text(
-      `${theme.fg("toolTitle", theme.bold(`Subagent call ${details.callId}`))} · ${theme.fg(allCompleted ? "success" : "warning", details.outcome)}`,
-      0,
-      0,
-    ),
-  );
+  const header = details.forwarded
+    ? theme.fg(
+        "toolTitle",
+        theme.bold(`The user forwarded the report of subagent ${details.runs[0]?.id ?? ""} from the subagents panel.`),
+      )
+    : `${theme.fg("toolTitle", theme.bold(`Subagent call ${details.callId}`))} · ${theme.fg(allCompleted ? "success" : "warning", details.outcome)}`;
+  container.addChild(new Text(header, 0, 0));
   let hasAnswers = false;
   for (const run of details.runs) {
     container.addChild(new Text(runRow(run, theme), 0, 0));

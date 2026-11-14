@@ -116,7 +116,7 @@ import {
   truncateTask,
   truncateThemedLine,
 } from "./rendering.js";
-import { buildCallReport, buildStartedText, describeModel, type ReportDetails } from "./report.js";
+import { buildStartedText, describeModel, type ReportDetails, reportCall } from "./report.js";
 import { renderBackgroundStart, renderReportMessage } from "./report-render.js";
 import {
   _resetRunRegistry,
@@ -739,7 +739,7 @@ export default function subagentExtension(pi: ExtensionAPI): void {
       const results = await runCall(plan, env, signal, onUpdate);
 
       const runs = plan.runs.map((p) => p.run);
-      const report = buildCallReport(plan.call, runs);
+      const report = reportCall(plan.call, runs);
       const mode = plan.call.mode;
       // Single / chain calls that did not fully complete are errors; a parallel call reports its
       // per-run outcomes and is never an error as a whole.

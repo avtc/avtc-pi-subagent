@@ -13,7 +13,7 @@ import type { ExtensionContext, ToolDefinition } from "@earendil-works/pi-coding
 import { Container, Text } from "@earendil-works/pi-tui";
 import { type DispatchEnv, isTerminal, planContinue, runCall, startBackgroundCall } from "./dispatch.js";
 import { formatDuration } from "./rendering.js";
-import { buildCallReport, buildStartedText, describeModel } from "./report.js";
+import { buildStartedText, describeModel, reportCall } from "./report.js";
 import { renderBackgroundStart } from "./report-render.js";
 import { getCall, getRun, listRuns, runsOf, type SubagentCall, type SubagentRun } from "./run-registry.js";
 import type { BackgroundStartDetails, SubagentDetails, ThemeLike } from "./types.js";
@@ -130,7 +130,7 @@ async function stopRuns(call: SubagentCall, runs: SubagentRun[]): Promise<string
   if (!call.background || !finalizes) return undefined;
   call.delivered = true;
   await call.finished;
-  return buildCallReport(call, runsOf(call));
+  return reportCall(call, runsOf(call));
 }
 
 async function stop(id: string): Promise<ControlResult> {
@@ -189,7 +189,7 @@ async function continueRun(
     });
   }
   const results = await runCall(plan, env, signal, NO_UPDATES);
-  const report = buildCallReport(plan.call, runsOf(plan.call));
+  const report = reportCall(plan.call, runsOf(plan.call));
   return { ...ok(report, { results }), ...(run.status === "completed" ? {} : { isError: true }) };
 }
 

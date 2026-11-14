@@ -74,12 +74,49 @@ function callOutcome(call: SubagentCall, runs: readonly SubagentRun[]): string {
   return `${runs.filter((r) => r.status === "completed").length}/${total} completed`;
 }
 
-/** Report text for a finished call: a header with the outcome, then one block per run. In a chain
- *  only the last executed step carries its answer (earlier answers were piped via `{previous}`). */
-export function buildCallReport(call: SubagentCall, runs: readonly SubagentRun[]): string {
+/** Which runs' blocks carry their answer: every run, except that in a chain only the last executed
+ *  step does (earlier answers were piped via `{previous}`). */
+function answerFlags(call: SubagentCall, runs: readonly SubagentRun[]): boolean[] {
   const lastExecuted = call.mode === "chain" ? runs.findLastIndex((r) => r.status !== "skipped") : -1;
-  const blocks = runs.map((run, i) => runBlock(run, call.mode !== "chain" || i === lastExecuted));
+  return runs.map((_, i) => call.mode !== "chain" || i === lastExecuted);
+}
+
+/** Report text for a finished call: a header with the outcome, then one block per run. */
+export function buildCallReport(call: SubagentCall, runs: readonly SubagentRun[]): string {
+  const withAnswer = answerFlags(call, runs);
+  const blocks = runs.map((run, i) => runBlock(run, withAnswer[i]));
   return [`Subagent call ${call.id} finished: ${callOutcome(call, runs)}.`, ...blocks].join("\n\n");
+}
+
+/** The run's last message: its final answer, or the text it streamed last. */
+export function lastMessage(run: SubagentRun): string {
+  return run.result?.finalAnswer || run.result?.output || "";
+}
+
+/** The report text of a call that is going to the agent now; records which answers it carries. */
+export function reportCall(call: SubagentCall, runs: readonly SubagentRun[]): string {
+  const withAnswer = answerFlags(call, runs);
+  runs.forEach((run, i) => {
+    if (run.status === "completed" && withAnswer[i]) run.deliveredAnswer = run.result?.finalAnswer || "";
+  });
+  return buildCallReport(call, runs);
+}
+
+/** Whether the run's current last message already reached the agent. */
+export function wasReported(run: SubagentRun): boolean {
+  return run.deliveredAnswer !== undefined && run.deliveredAnswer === lastMessage(run);
+}
+
+/** Agent-facing text of a report the user forwards from the subagents panel. */
+export function buildForwardedReport(run: SubagentRun): string {
+  const model = describeModel(run.result?.model ?? run.model, run.modelIgnored);
+  return [
+    `The user forwarded the report of subagent ${run.id} from the subagents panel.`,
+    "",
+    `=== ${run.id} ${run.agent} · ${run.status} · ${model} ===`,
+    `session: ${run.sessionFile}`,
+    lastMessage(run) || "(no output)",
+  ].join("\n");
 }
 
 /** Immediate result of a background call: ids, models, and session files of the started runs. */
@@ -113,6 +150,8 @@ export interface ReportDetails {
   mode: ExecutionMode;
   outcome: string;
   runs: ReportRunSummary[];
+  /** A single run's report the user forwarded from the subagents panel. */
+  forwarded?: boolean;
 }
 
 /** Details for the report message renderer. */
@@ -121,18 +160,31 @@ export function buildReportDetails(call: SubagentCall, runs: readonly SubagentRu
     callId: call.id,
     mode: call.mode,
     outcome: callOutcome(call, runs),
-    runs: runs.map((run) => {
-      const r = run.result;
-      return {
-        id: run.id,
-        agent: run.agent,
-        status: run.status,
-        model: r?.model ?? run.model,
-        usage: r?.usage,
-        elapsedMs: r?.startTime !== undefined && r.endTime !== undefined ? r.endTime - r.startTime : undefined,
-        finalAnswer: run.status === "completed" ? r?.finalAnswer : undefined,
-        error: run.status === "failed" && r ? failureReason(r) : undefined,
-      };
-    }),
+    runs: runs.map((run) => runSummary(run, run.status === "completed" ? run.result?.finalAnswer : undefined)),
+  };
+}
+
+function runSummary(run: SubagentRun, answer: string | undefined): ReportRunSummary {
+  const r = run.result;
+  return {
+    id: run.id,
+    agent: run.agent,
+    status: run.status,
+    model: r?.model ?? run.model,
+    usage: r?.usage,
+    elapsedMs: r?.startTime !== undefined && r.endTime !== undefined ? r.endTime - r.startTime : undefined,
+    finalAnswer: answer,
+    error: run.status === "failed" && r ? failureReason(r) : undefined,
+  };
+}
+
+/** Details for the chat rendering of a forwarded report. */
+export function buildForwardedDetails(run: SubagentRun): ReportDetails {
+  return {
+    callId: run.callId,
+    mode: "single",
+    outcome: run.status,
+    runs: [runSummary(run, lastMessage(run) || undefined)],
+    forwarded: true,
   };
 }

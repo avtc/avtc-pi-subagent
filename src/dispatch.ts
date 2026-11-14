@@ -30,7 +30,7 @@ import {
   runSingleAgent,
 } from "./process-runner.js";
 import { createPlaceholderResult } from "./progress-tracking.js";
-import { buildCallReport, buildReportDetails } from "./report.js";
+import { buildReportDetails, reportCall } from "./report.js";
 import {
   createCall,
   createRun,
@@ -396,7 +396,7 @@ function deliverCallReport(call: SubagentCall): void {
   call.delivered = true;
   const runs = runsOf(call);
   deliverReport({
-    text: buildCallReport(call, runs),
+    text: reportCall(call, runs),
     details: buildReportDetails(call, runs),
     triggerTurn: call.triggerTurn,
   });
