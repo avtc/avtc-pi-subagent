@@ -18,6 +18,7 @@ import * as path from "node:path";
 import { Type } from "@earendil-works/pi-ai/compat";
 import type { ExtensionAPI, ExtensionContext, ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { Container, Text } from "@earendil-works/pi-tui";
+import { ActivityWidget, type WidgetUi } from "./activity-widget.js";
 import type { AgentConfig, AgentDiscoveryResult } from "./agents.js";
 import {
   discoverAgents as _realDiscoverAgents,
@@ -770,6 +771,9 @@ export default function subagentExtension(pi: ExtensionAPI): void {
   // bundled + user + project agents).
   pi.registerTool(subagentTool);
 
+  /** The activity widget of the current session (root TUI sessions only). */
+  let activityWidget: ActivityWidget | null = null;
+
   // Managing subagents (list / steer / stop / continue) is a root-session capability: a nested
   // subagent's runs are its own children, invisible to the agent above.
   const controlTool = isRootSession()
@@ -870,6 +874,14 @@ export default function subagentExtension(pi: ExtensionAPI): void {
       // Background reports reach the agent as follow-up messages that start a turn when it is
       // idle. Bound per session (a /reload rebinds the new activation's pi and flushes reports
       // that finished in between).
+      // Activity widget: the root session's terminal UI only.
+      activityWidget?.dispose();
+      activityWidget = null;
+      const session = (ctx ?? {}) as { mode?: string; ui?: unknown };
+      if (isRootSession() && session.mode === "tui" && session.ui) {
+        activityWidget = new ActivityWidget();
+        activityWidget.bind(session.ui as WidgetUi);
+      }
       bindReportSink((report) => {
         pi.sendMessage(
           {
@@ -900,6 +912,8 @@ export default function subagentExtension(pi: ExtensionAPI): void {
       // the session's subagent work — a later report would land in another session.
       if ((event as { reason?: string } | undefined)?.reason !== "reload") abandonSession();
       unbindReportSink();
+      activityWidget?.dispose();
+      activityWidget = null;
       watchdog?.stop();
       _state.cachedApi = null;
     }),

@@ -106,6 +106,8 @@ interface RegistryState {
    *  /reload), when reports queue in `pendingReports`. */
   sink: ((report: ReportMessage) => void) | null;
   pendingReports: ReportMessage[];
+  /** Notified when runs are added or change status (UI refresh). */
+  listeners: Set<() => void>;
 }
 
 const REGISTRY_KEY = "__piSubagentRunRegistry";
@@ -130,6 +132,7 @@ function createState(): RegistryState {
     exitHookInstalled: false,
     sink: null,
     pendingReports: [],
+    listeners: new Set(),
   };
   return state;
 }
@@ -198,7 +201,26 @@ export function createRun(call: SubagentCall, init: NewRun): SubagentRun {
   };
   s.runs.set(run.id, run);
   call.runIds.push(run.id);
+  notifyRegistryChange();
   return run;
+}
+
+/** Subscribe to run additions / status changes; returns the unsubscribe function. */
+export function onRegistryChange(listener: () => void): () => void {
+  const listeners = state().listeners;
+  listeners.add(listener);
+  return () => listeners.delete(listener);
+}
+
+/** Tell subscribers that runs changed. A failing listener does not affect the others. */
+export function notifyRegistryChange(): void {
+  for (const listener of [...state().listeners]) {
+    try {
+      listener();
+    } catch {
+      // UI refresh failures must never break dispatch.
+    }
+  }
 }
 
 /** The runs of `call`, in dispatch order (as they ended within this call, for continued runs). */
@@ -242,6 +264,7 @@ export function moveRunToCall(
   run.model = model;
   run.modelIgnored = modelIgnored;
   call.runIds.push(run.id);
+  notifyRegistryChange();
 }
 
 /** Deliver a report through the bound sink, or queue it until a sink is bound. A sink that throws
@@ -293,6 +316,7 @@ export function abandonSession(): void {
   s.runCounter = 0;
   s.callCounter = 0;
   s.pendingReports = [];
+  notifyRegistryChange();
 }
 
 /** @internal Test-only: drop all calls/runs, reset the id counters, and start a fresh gate and

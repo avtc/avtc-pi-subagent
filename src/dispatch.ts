@@ -36,6 +36,7 @@ import {
   createRun,
   deliverReport,
   moveRunToCall,
+  notifyRegistryChange,
   runsOf,
   type SubagentCall,
   type SubagentRun,
@@ -270,6 +271,7 @@ async function runOne(
     });
     run.result = stopped;
     run.status = "stopped";
+    notifyRegistryChange();
     return stopped;
   }
   const options: RunSingleAgentOptions = {
@@ -281,6 +283,7 @@ async function runOne(
       run.status = "running";
       run.started = true;
       run.result = live;
+      notifyRegistryChange();
     },
     onEvent: (event) => appendTranscriptEvent(run.transcript, event),
   };
@@ -312,6 +315,7 @@ async function runOne(
     throw err;
   } finally {
     run.handle = undefined;
+    notifyRegistryChange();
   }
 }
 
@@ -426,6 +430,7 @@ async function runChain(
     results.push(result);
     if (isResultError(result)) {
       for (const rest of plan.runs.slice(i + 1)) rest.run.status = "skipped";
+      notifyRegistryChange();
       break;
     }
     previousOutput = result.output || "";
