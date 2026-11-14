@@ -11,6 +11,8 @@ import { listRuns, onRegistryChange } from "./run-registry.js";
 import type { ThemeLike } from "./types.js";
 
 const WIDGET_KEY = "subagents";
+/** setWidget content that removes the widget. */
+const CLEAR_WIDGET: ((tui: unknown, theme: ThemeLike) => Text) | undefined = undefined;
 /** Coalesce bursts of registry changes (a parallel call starting many runs) into one repaint. */
 const REFRESH_DELAY_MS = 100;
 
@@ -84,7 +86,7 @@ export class ActivityWidget {
     if (key === this.shownKey) return;
     this.shownKey = key;
     if (counts.running === 0 && counts.queued === 0) {
-      this.ui.setWidget(WIDGET_KEY, undefined, { placement: "aboveEditor" });
+      this.ui.setWidget(WIDGET_KEY, CLEAR_WIDGET, { placement: "aboveEditor" });
       return;
     }
     this.ui.setWidget(WIDGET_KEY, (_tui, theme) => new Text(activityLine(counts, theme), 0, 0), {
