@@ -19,7 +19,7 @@ A subagent tool supporting context compaction and nested subagents — user-cust
 - **Extensible** — other extensions integrate via the `pi-subagent:ready` event (model resolvers, prompt transformers, agent/skill paths).
 - **Background subagents** — in the main session every subagent call returns at once; one report per call arrives as a follow-up message when all its subagents finish (see [Background subagents](#background-subagents)).
 - **Subagent control** — the agent lists, steers (RPC), stops, and continues its subagents with `subagent_control`; a finished or stopped subagent resumes its own session.
-- **Subagents panel** — `alt+s` or `/subagents`: the session's subagents with live progress or the full transcript, steering and stopping; a widget above the editor counts running and queued subagents.
+- **Subagents panel** — `alt+a` or `/subagents`: the session's subagents with live progress or the full transcript, steering and stopping; a widget above the editor counts running and queued subagents.
 
 ## Installation
 
@@ -54,7 +54,7 @@ Controls how subagent child processes run. Set via the `/subagent:settings` **Sp
 With **Background subagents** on (the default), every subagent call from the main session runs in the background: the tool immediately returns the call id and each subagent's id, model, and session file, and the agent keeps working. When all subagents of a call are done, one report for that call arrives as a follow-up message and starts a turn if the agent is idle. The report carries each subagent's final answer; a stopped or failed subagent reports its status, the failure reason, and its session file.
 
 - `subagent_control` lets the agent `list` its subagents, `steer` a running one (RPC spawn mode), `stop` a subagent or a whole call, and `continue` a subagent — a running one receives a follow-up message, a finished or stopped one resumes its session.
-- `alt+s` or `/subagents` opens the subagents panel: the session's calls and subagents, a detail view with the live progress or the full transcript (`t`), steering (`s`), and stopping (`x` twice).
+- `alt+a` or `/subagents` opens the subagents panel: the session's calls and subagents, a detail view with the live progress or the full transcript (`t`), steering (`s`), and stopping (`x` twice).
 - A widget above the editor shows how many subagents are running and queued.
 - Background subagents keep running across `/reload`; `/new`, `/resume`, fork, and quitting pi stop them.
 - Subagents run their own nested subagents in the foreground.
@@ -81,7 +81,7 @@ Building an extension that integrates with subagents (model resolvers, prompt tr
 | Command | Description |
 |---|---|
 | `/subagent:settings` | Open the settings UI (concurrency, timeouts, max depth, spawn mode, agent model override, background subagents) |
-| `/subagents` | Open the subagents panel (also `alt+s`) |
+| `/subagents` | Open the subagents panel (also `alt+a`) |
 
 ## Full suite
 

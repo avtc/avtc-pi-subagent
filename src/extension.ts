@@ -30,7 +30,7 @@ import {
   type ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
 import { Container, Text } from "@earendil-works/pi-tui";
-import { ActivityWidget, type WidgetUi } from "./activity-widget.js";
+import { ActivityWidget, PANEL_SHORTCUT, type WidgetUi } from "./activity-widget.js";
 import type { AgentConfig, AgentDiscoveryResult } from "./agents.js";
 import {
   discoverAgents as _realDiscoverAgents,
@@ -842,7 +842,7 @@ export default function subagentExtension(pi: ExtensionAPI): void {
     );
   };
   if (isRootSession()) {
-    pi.registerShortcut("alt+s", { description: "Open the subagents panel", handler: openPanel });
+    pi.registerShortcut(PANEL_SHORTCUT, { description: "Open the subagents panel", handler: openPanel });
     pi.registerCommand("subagents", {
       description: "Show subagents of this session (list, live transcript, steer, stop)",
       handler: (_args, ctx) => openPanel(ctx),

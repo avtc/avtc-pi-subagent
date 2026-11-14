@@ -10,6 +10,9 @@ import { Text } from "@earendil-works/pi-tui";
 import { listRuns, onRegistryChange } from "./run-registry.js";
 import type { ThemeLike } from "./types.js";
 
+/** The key that opens the subagents panel (shown in the widget). */
+export const PANEL_SHORTCUT = "alt+a";
+
 const WIDGET_KEY = "subagents";
 /** setWidget content that removes the widget. */
 const CLEAR_WIDGET: ((tui: unknown, theme: ThemeLike) => Text) | undefined = undefined;
@@ -36,11 +39,11 @@ export function activityCounts(): { running: number; queued: number } {
   return { running, queued };
 }
 
-/** `subagents: ▶ 5 · ○ 1 · alt+s` (the queued part only when something waits). */
+/** `subagents: ▶ 5 · ○ 1 · alt+a` (the queued part only when something waits). */
 export function activityLine(counts: { running: number; queued: number }, theme: ThemeLike): string {
   const parts = [theme.fg("accent", `▶ ${counts.running}`)];
   if (counts.queued > 0) parts.push(theme.fg("dim", `○ ${counts.queued}`));
-  parts.push(theme.fg("dim", "alt+s"));
+  parts.push(theme.fg("dim", PANEL_SHORTCUT));
   return `${theme.fg("dim", "subagents:")} ${parts.join(theme.fg("dim", " · "))}`;
 }
 

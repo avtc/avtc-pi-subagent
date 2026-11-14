@@ -265,10 +265,10 @@ describe("subagents panel", () => {
     expect(screen()).toContain("No subagents in this session.");
   });
 
-  it("registers alt+s and /subagents in the root session; outside the TUI it explains why", async () => {
+  it("registers alt+a and /subagents in the root session; outside the TUI it explains why", async () => {
     await setup({}, NO_STDIN, { agent: "worker", task: "a" });
     expect(h.pi.registerShortcut).toHaveBeenCalledWith(
-      "alt+s",
+      "alt+a",
       expect.objectContaining({ description: "Open the subagents panel" }),
     );
     const notify = vi.fn();

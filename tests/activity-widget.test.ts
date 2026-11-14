@@ -28,8 +28,8 @@ const settle = async () => {
 
 describe("activityLine", () => {
   it("shows running, and queued only when something waits", () => {
-    expect(activityLine({ running: 5, queued: 1 }, mockTheme)).toBe("subagents: ▶ 5 · ○ 1 · alt+s");
-    expect(activityLine({ running: 2, queued: 0 }, mockTheme)).toBe("subagents: ▶ 2 · alt+s");
+    expect(activityLine({ running: 5, queued: 1 }, mockTheme)).toBe("subagents: ▶ 5 · ○ 1 · alt+a");
+    expect(activityLine({ running: 2, queued: 0 }, mockTheme)).toBe("subagents: ▶ 2 · alt+a");
   });
 });
 
@@ -74,12 +74,12 @@ describe("activity widget", () => {
     await tool.execute("id", { tasks }, NO_SIGNAL, NO_UPDATES, h.ctx);
     await waitForProcs(h.procs, 1);
     await settle();
-    expect(shown()).toBe("subagents: ▶ 1 · ○ 1 · alt+s");
+    expect(shown()).toBe("subagents: ▶ 1 · ○ 1 · alt+a");
 
     finishChild(h.procs[0], "a", EXIT_CODE_SUCCESS);
     await waitForProcs(h.procs, 2);
     await settle();
-    expect(shown()).toBe("subagents: ▶ 1 · alt+s");
+    expect(shown()).toBe("subagents: ▶ 1 · alt+a");
 
     finishChild(h.procs[1], "b", EXIT_CODE_SUCCESS);
     await settle();
