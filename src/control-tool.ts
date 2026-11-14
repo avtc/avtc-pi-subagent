@@ -11,12 +11,23 @@ import { StringEnum } from "@earendil-works/pi-ai";
 import { Type } from "@earendil-works/pi-ai/compat";
 import type { ExtensionContext, ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { Container, Text } from "@earendil-works/pi-tui";
-import { type DispatchEnv, isTerminal, planContinue, runCall, startBackgroundCall } from "./dispatch.js";
+import { type DispatchEnv, planContinue, runCall, startBackgroundCall } from "./dispatch.js";
 import { formatDuration } from "./rendering.js";
 import { buildStartedText, describeModel, reportCall } from "./report.js";
 import { renderBackgroundStart } from "./report-render.js";
 import { type CallRecord, callRecord } from "./run-records.js";
-import { getCall, getRun, listRuns, runsOf, type SubagentCall, type SubagentRun } from "./run-registry.js";
+import {
+  activeRuns,
+  getCall,
+  getRun,
+  isTerminal,
+  listRuns,
+  requestStop,
+  runsOf,
+  type SubagentCall,
+  type SubagentRun,
+  steerRun,
+} from "./run-registry.js";
 import type { BackgroundStartDetails, SubagentDetails, ThemeLike } from "./types.js";
 
 const CONTROL_DESCRIPTION =
@@ -106,11 +117,9 @@ function targetRun(id: string): SubagentRun | ControlResult {
 }
 
 function steer(run: SubagentRun, message: string): ControlResult {
-  if (run.status !== "running" || !run.handle) return notRunning(run);
-  if (run.handle.spawnMode === "json") {
-    return fail(`Steering needs RPC spawn mode; subagent ${run.id} runs in JSON mode.`);
-  }
-  if (!run.handle.steer(message)) return notRunning(run);
+  const outcome = steerRun(run, message);
+  if (outcome === "json-mode") return fail(`Steering needs RPC spawn mode; subagent ${run.id} runs in JSON mode.`);
+  if (outcome === "not-running") return notRunning(run);
   return ok(`Message sent to ${run.id}; it applies at the subagent's next turn boundary.`, NO_DETAILS);
 }
 
@@ -118,10 +127,7 @@ function steer(run: SubagentRun, message: string): ControlResult {
  *  inline instead of being sent as a follow-up (the agent asked for it; no extra turn). */
 async function stopRuns(call: SubagentCall, runs: SubagentRun[]): Promise<string | undefined> {
   const stopping = new Set(runs.map((r) => r.id));
-  for (const run of runs) {
-    run.stopRequested = true;
-    run.handle?.stop();
-  }
+  for (const run of runs) requestStop(run);
   // The call ends now when nothing else will run: for a chain, every step before the first
   // stopped one is done (the steps after it are skipped); otherwise every other run is done.
   const all = runsOf(call);
@@ -139,7 +145,7 @@ async function stopRuns(call: SubagentCall, runs: SubagentRun[]): Promise<string
 async function stop(id: string): Promise<ControlResult> {
   const call = getCall(id);
   if (call) {
-    const active = runsOf(call).filter((r) => !isTerminal(r));
+    const active = activeRuns(call);
     if (active.length === 0) return fail(`Call ${id} has no running subagents.`);
     const report = await stopRuns(call, active);
     const head = `Stopped call ${id} (${plural(active.length)}).`;

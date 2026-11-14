@@ -270,6 +270,41 @@ export function listRuns(): SubagentRun[] {
   return [...state().runs.values()];
 }
 
+// ── run operations (shared by subagent_control and the subagents panel) ─────────
+
+/** Statuses after which a run no longer changes. */
+const TERMINAL: ReadonlySet<RunStatus> = new Set<RunStatus>(["completed", "failed", "stopped", "skipped"]);
+
+/** Whether a run no longer changes (finished, failed, stopped, or skipped). */
+export function isTerminal(run: SubagentRun): boolean {
+  return TERMINAL.has(run.status);
+}
+
+/** The runs of `call` that are still queued or running. */
+export function activeRuns(call: SubagentCall): SubagentRun[] {
+  return runsOf(call).filter((run) => !isTerminal(run));
+}
+
+/** Ask a queued or running run to stop (a queued one never starts). False when it already ended. */
+export function requestStop(run: SubagentRun): boolean {
+  if (isTerminal(run)) return false;
+  run.stopRequested = true;
+  run.handle?.stop();
+  return true;
+}
+
+/** Whether a message can be steered into `run` now (running in RPC spawn mode). */
+export function canSteer(run: SubagentRun): boolean {
+  return run.status === "running" && run.handle?.spawnMode === "rpc";
+}
+
+/** Steer `run` with `message` (applied at its next turn boundary). */
+export function steerRun(run: SubagentRun, message: string): "sent" | "not-running" | "json-mode" {
+  if (run.status !== "running" || !run.handle) return "not-running";
+  if (run.handle.spawnMode === "json") return "json-mode";
+  return run.handle.steer(message) ? "sent" : "not-running";
+}
+
 /** Replace the (empty) record with calls and runs restored from the session; new ids continue after
  *  the highest restored ones. */
 export function restoreRegistry(calls: readonly SubagentCall[], runs: readonly SubagentRun[]): void {
@@ -345,12 +380,7 @@ export function abandonSession(): void {
   for (const call of s.calls.values()) {
     if (call.state === "active") call.state = "abandoned";
   }
-  for (const run of s.runs.values()) {
-    if (run.status === "queued" || run.status === "running") {
-      run.stopRequested = true;
-      run.handle?.stop();
-    }
-  }
+  for (const run of s.runs.values()) requestStop(run);
   s.runs = new Map();
   s.calls = new Map();
   s.runCounter = 0;

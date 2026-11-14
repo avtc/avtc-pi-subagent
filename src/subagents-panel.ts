@@ -18,7 +18,6 @@ import {
   visibleWidth,
   wrapTextWithAnsi,
 } from "@earendil-works/pi-tui";
-import { isTerminal } from "./dispatch.js";
 import { canContinue, type PanelActions } from "./panel-actions.js";
 import { createPlaceholderResult } from "./progress-tracking.js";
 import {
@@ -40,14 +39,18 @@ import {
 import { wasReported } from "./report.js";
 import { loadRestoredTranscript } from "./run-records.js";
 import {
+  canSteer,
   getRun,
+  isTerminal,
   listCalls,
   listRuns,
   onRegistryChange,
   type RunStatus,
+  requestStop,
   runsOf,
   type SubagentCall,
   type SubagentRun,
+  steerRun,
 } from "./run-registry.js";
 import type { TranscriptView } from "./transcript-view.js";
 import type { AgentProgress, SingleResult, ThemeLike } from "./types.js";
@@ -314,7 +317,7 @@ export class SubagentsPanel implements Component {
     const hints = [this.following ? "following" : "paused — end to follow", "↑↓ PgUp PgDn Home End scroll"];
     if (this.detailMode === "full") hints.push("ctrl+o expand", "t progress");
     else hints.push("t transcript");
-    if (run && this.canSteer(run)) hints.push("s steer");
+    if (run && canSteer(run)) hints.push("s steer");
     if (run && canContinue(run)) hints.push("c continue", "r report");
     if (run && !isTerminal(run)) hints.push("x stop");
     hints.push("esc back");
@@ -322,10 +325,6 @@ export class SubagentsPanel implements Component {
   }
 
   // ── actions ──────────────────────────────────────────────────────────────
-
-  private canSteer(run: SubagentRun): boolean {
-    return run.status === "running" && run.handle?.spawnMode === "rpc";
-  }
 
   private note(text: string): void {
     this.flash = { text, until: Date.now() + FLASH_MS };
@@ -373,8 +372,7 @@ export class SubagentsPanel implements Component {
       this.note(this.theme.fg("error", `Could not stop ${runId}: ${run ? run.status : "unknown id"}`));
       return;
     }
-    run.stopRequested = true;
-    run.handle?.stop();
+    requestStop(run);
   }
 
   /** Open the footer's text input; `submit` gets the non-empty text. */
@@ -394,8 +392,7 @@ export class SubagentsPanel implements Component {
   private startSteer(run: SubagentRun): void {
     this.openInput(`Steer ${run.id}: `, (text) => {
       const current = getRun(run.id);
-      if (current && this.canSteer(current) && current.handle?.steer(text))
-        this.note(this.theme.fg("success", "Sent."));
+      if (current && steerRun(current, text) === "sent") this.note(this.theme.fg("success", "Sent."));
       else this.note(this.theme.fg("error", `Could not send to ${run.id}: ${current ? current.status : "unknown id"}`));
     });
   }
@@ -492,7 +489,7 @@ export class SubagentsPanel implements Component {
       this.detailScroll = 0;
     } else if (matchesKey(data, "t")) this.detailMode = this.detailMode === "full" ? "progress" : "full";
     else if (matchesKey(data, "ctrl+o") && this.detailMode === "full") this.transcriptView.toggleExpanded();
-    else if (matchesKey(data, "s") && this.canSteer(run)) this.startSteer(run);
+    else if (matchesKey(data, "s") && canSteer(run)) this.startSteer(run);
     else if (matchesKey(data, "c") && canContinue(run)) this.startContinue(run);
     else if (matchesKey(data, "r") && canContinue(run)) this.handleReportKey(run, pendingReport);
     else if (matchesKey(data, "x")) {

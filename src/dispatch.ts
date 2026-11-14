@@ -37,6 +37,7 @@ import {
   createRun,
   deliverReport,
   discardCall,
+  isTerminal,
   moveRunToCall,
   notifyRegistryChange,
   runsOf,
@@ -352,14 +353,6 @@ export async function runCall(
     // An abandoned call (its session went away) stays abandoned: its report is never delivered.
     if (plan.call.state === "active") plan.call.state = "finished";
   }
-}
-
-/** Statuses after which a run no longer changes. */
-const TERMINAL: ReadonlySet<string> = new Set(["completed", "failed", "stopped", "skipped"]);
-
-/** Whether a run no longer changes (finished, failed, stopped, or skipped). */
-export function isTerminal(run: SubagentRun): boolean {
-  return TERMINAL.has(run.status);
 }
 
 /** No fork session to branch: a continued fork run reuses its own session file. */

@@ -9,10 +9,10 @@
  * report does start the agent's turn: handing the result over is the point.
  */
 
-import { type DispatchEnv, isTerminal, planContinue, startBackgroundCall } from "./dispatch.js";
+import { type DispatchEnv, planContinue, startBackgroundCall } from "./dispatch.js";
 import { buildForwardedDetails, buildForwardedReport, lastMessage } from "./report.js";
 import { callRecord } from "./run-records.js";
-import { deliverReport, getCall, getRun, type SubagentRun } from "./run-registry.js";
+import { deliverReport, getCall, getRun, isTerminal, type SubagentRun } from "./run-registry.js";
 
 /** Keep the model the run last used (the user does not pick one in the panel). */
 const NO_MODEL_REQUEST: string | undefined = undefined;
