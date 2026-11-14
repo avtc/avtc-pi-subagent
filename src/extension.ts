@@ -16,7 +16,19 @@ import * as fs from "node:fs";
 import { homedir } from "node:os";
 import * as path from "node:path";
 import { Type } from "@earendil-works/pi-ai/compat";
-import type { ExtensionAPI, ExtensionContext, ToolDefinition } from "@earendil-works/pi-coding-agent";
+import {
+  createBashToolDefinition,
+  createEditToolDefinition,
+  createFindToolDefinition,
+  createGrepToolDefinition,
+  createLsToolDefinition,
+  createPowerShellToolDefinition,
+  createReadToolDefinition,
+  createWriteToolDefinition,
+  type ExtensionAPI,
+  type ExtensionContext,
+  type ToolDefinition,
+} from "@earendil-works/pi-coding-agent";
 import { Container, Text } from "@earendil-works/pi-tui";
 import { ActivityWidget, type WidgetUi } from "./activity-widget.js";
 import type { AgentConfig, AgentDiscoveryResult } from "./agents.js";
@@ -130,6 +142,7 @@ import {
 import { SubagentsPanel } from "./subagents-panel.js";
 import { _resetToolEnforcementState, enforceChildToolPolicy, hardStop } from "./tool-enforcement.js";
 import { resolveToolPolicy } from "./tool-resolution.js";
+import { type ToolRendererLookup, TranscriptView } from "./transcript-view.js";
 import type { SingleResult, SubagentDetails, ThemeLike } from "./types.js";
 import { isResultError } from "./types.js";
 
@@ -785,6 +798,32 @@ export default function subagentExtension(pi: ExtensionAPI): void {
     : null;
   if (controlTool) pi.registerTool(controlTool);
 
+  // Tool renderers for the panel's full view: this extension's tools, and pi's built-in tools
+  // (created once per cwd — only their renderers are used).
+  const builtinRenderers = new Map<string, Map<string, ToolDefinition>>();
+  const toolRenderers =
+    (cwd: string): ToolRendererLookup =>
+    (toolName) => {
+      if (toolName === subagentTool.name) return subagentTool as unknown as ToolDefinition;
+      if (controlTool && toolName === controlTool.name) return controlTool as unknown as ToolDefinition;
+      let builtins = builtinRenderers.get(cwd);
+      if (!builtins) {
+        const definitions = [
+          createBashToolDefinition(cwd),
+          createReadToolDefinition(cwd),
+          createEditToolDefinition(cwd),
+          createWriteToolDefinition(cwd),
+          createGrepToolDefinition(cwd),
+          createFindToolDefinition(cwd),
+          createLsToolDefinition(cwd),
+          createPowerShellToolDefinition(cwd),
+        ] as unknown as ToolDefinition[];
+        builtins = new Map(definitions.map((d) => [d.name, d]));
+        builtinRenderers.set(cwd, builtins);
+      }
+      return builtins.get(toolName);
+    };
+
   // The subagents panel (list / detail / steer / stop) — root-session terminal UI.
   const openPanel = async (ctx: ExtensionContext): Promise<void> => {
     if (ctx.mode !== "tui") {
@@ -792,7 +831,13 @@ export default function subagentExtension(pi: ExtensionAPI): void {
       return;
     }
     await ctx.ui.custom<void>(
-      (tui, theme, _keybindings, done) => new SubagentsPanel(tui, theme as unknown as ThemeLike, () => done()),
+      (tui, theme, _keybindings, done) =>
+        new SubagentsPanel(
+          tui,
+          theme as unknown as ThemeLike,
+          new TranscriptView(tui, toolRenderers(ctx.cwd), ctx.cwd),
+          () => done(),
+        ),
       { overlay: true, overlayOptions: { width: "90%", maxHeight: "85%", anchor: "center" } },
     );
   };

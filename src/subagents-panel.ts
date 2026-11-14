@@ -32,6 +32,7 @@ import {
   type SubagentCall,
   type SubagentRun,
 } from "./run-registry.js";
+import type { TranscriptView } from "./transcript-view.js";
 import type { AgentProgress, SingleResult, ThemeLike } from "./types.js";
 
 /** Live refresh while the panel is open (elapsed times, streaming text). */
@@ -86,6 +87,8 @@ interface ListEntry {
 
 export class SubagentsPanel implements Component {
   private view: "list" | "detail" = "list";
+  /** Detail view mode: the expanded progress render, or the full transcript. */
+  private detailMode: "progress" | "full" = "progress";
   private selected = 0;
   private listScroll = 0;
   private detailRunId: string | null = null;
@@ -100,6 +103,7 @@ export class SubagentsPanel implements Component {
   constructor(
     private readonly tui: TUI,
     private readonly theme: ThemeLike,
+    private readonly transcriptView: TranscriptView,
     private readonly close: () => void,
   ) {
     this.timer = setInterval(() => this.tui.requestRender(), REFRESH_MS);
@@ -186,7 +190,8 @@ export class SubagentsPanel implements Component {
       NO_COLLAPSED_TOOL_LIMIT,
     ).render(width);
     const session = wrapTextWithAnsi(this.theme.fg("dim", `session: ${run.sessionFile}`), width);
-    const lines = [rendered[0] ?? "", ...session, ...rendered.slice(1)];
+    const body = this.detailMode === "full" ? this.transcriptView.render(run, width, this.theme) : rendered.slice(1);
+    const lines = [rendered[0] ?? "", ...session, ...body];
     if (run.status === "queued")
       lines.push(this.theme.fg("dim", "Queued — waiting for a free slot (concurrency limit)."));
     else if (
@@ -218,6 +223,8 @@ export class SubagentsPanel implements Component {
     if (this.view === "list") return [t.fg("dim", "↑↓ select · enter open · x stop · esc close")];
     const run = this.detailRun();
     const hints = [this.following ? "following" : "paused — end to follow", "↑↓ PgUp PgDn scroll"];
+    if (this.detailMode === "full") hints.push("ctrl+o expand", "t progress");
+    else hints.push("t transcript");
     if (run && this.canSteer(run)) hints.push("s steer");
     if (run && !isTerminal(run)) hints.push("x stop");
     hints.push("esc back");
@@ -328,6 +335,8 @@ export class SubagentsPanel implements Component {
     else if (matchesKey(data, "pageUp")) this.scrollBy(-page);
     else if (matchesKey(data, "pageDown")) this.scrollBy(page);
     else if (matchesKey(data, "end")) this.following = true;
+    else if (matchesKey(data, "t")) this.detailMode = this.detailMode === "full" ? "progress" : "full";
+    else if (matchesKey(data, "ctrl+o") && this.detailMode === "full") this.transcriptView.toggleExpanded();
     else if (matchesKey(data, "s") && this.canSteer(run)) this.startSteer(run);
     else if (matchesKey(data, "x")) {
       this.confirmStop = pendingStop;

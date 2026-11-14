@@ -3,12 +3,14 @@
 
 import type { ChildProcess } from "node:child_process";
 import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
+import { initTheme } from "@earendil-works/pi-coding-agent";
 import type { TUI } from "@earendil-works/pi-tui";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { _resetAllTestHooks } from "../src/extension.js";
 import { getRun } from "../src/run-registry.js";
 import type { SubagentSettings } from "../src/schema.js";
 import { SubagentsPanel } from "../src/subagents-panel.js";
+import { TranscriptView } from "../src/transcript-view.js";
 import {
   createDispatchHarness,
   type DispatchHarness,
@@ -29,6 +31,8 @@ const WIDTH = 120;
 const ESC = "\x1b";
 const ENTER = "\r";
 const DOWN = "\x1b[B";
+/** No tool renderers: every tool uses pi's generic rendering. */
+const NO_RENDERERS = () => undefined;
 
 const settle = async () => {
   for (let i = 0; i < 20; i++) await new Promise((r) => setTimeout(r, 1));
@@ -37,6 +41,9 @@ const settle = async () => {
 type MockStdin = { write: ReturnType<typeof vi.fn> };
 const stdinCommands = (proc: ChildProcess) =>
   (proc.stdin as unknown as MockStdin).write.mock.calls.map((c) => JSON.parse(String(c[0])) as Record<string, unknown>);
+
+// pi's message / tool components read the global theme (initialized by pi's interactive mode).
+beforeAll(() => initTheme("dark", false));
 
 describe("subagents panel", () => {
   let h: DispatchHarness;
@@ -49,7 +56,7 @@ describe("subagents panel", () => {
     h = createDispatchHarness([{ name: "worker" }, { name: "reviewer" }], withStdin);
     h.emitter.emit("session_start", { type: "session_start", reason: "startup" }, h.ctx);
     await (h.tools.get("subagent") as ToolDefinition).execute("id", params, NO_SIGNAL, NO_UPDATES, h.ctx);
-    panel = new SubagentsPanel(tui, mockTheme, close);
+    panel = new SubagentsPanel(tui, mockTheme, new TranscriptView(tui, NO_RENDERERS, process.cwd()), close);
   };
 
   const screen = () => panel.render(WIDTH).join("\n");
@@ -96,7 +103,7 @@ describe("subagents panel", () => {
     const flat = (s: string) => s.replace(/\s+/g, "");
     expect(flat(text)).toContain(flat(`session: ${getRun("s1")?.sessionFile}`)); // wrapped, not cut
     expect(text).toContain("→ read");
-    expect(text).toContain("following · ↑↓ PgUp PgDn scroll · x stop · esc back");
+    expect(text).toContain("following · ↑↓ PgUp PgDn scroll · t transcript · x stop · esc back");
     panel.handleInput(ESC);
     expect(screen()).toContain("enter open");
     panel.handleInput(ESC);
@@ -153,9 +160,88 @@ describe("subagents panel", () => {
     expect(screen()).not.toContain("enter send");
   });
 
+  it("t switches the detail view to the full transcript drawn with pi's components, and back", async () => {
+    await setup({}, NO_STDIN, { agent: "worker", task: "build it" });
+    await waitForProcs(h.procs, 1);
+    emitChildEvents(h.procs[0], [
+      { type: "message_end", message: { role: "user", content: [{ type: "text", text: "Task: build it" }] } },
+      {
+        type: "message_end",
+        message: { role: "assistant", content: [{ type: "text", text: "I will read the file first." }] },
+      },
+      { type: "tool_execution_start", toolCallId: "t1", toolName: "custom_tool", args: { path: "a.ts" } },
+      {
+        type: "tool_execution_end",
+        toolCallId: "t1",
+        toolName: "custom_tool",
+        result: { content: [{ type: "text", text: "FILE CONTENTS" }] },
+        isError: false,
+      },
+      { type: "compaction_start", reason: "threshold" },
+      { type: "compaction_end", reason: "threshold" },
+    ]);
+    panel.handleInput(ENTER);
+    expect(screen()).toContain("t transcript");
+    expect(screen()).not.toContain("Task: build it"); // the progress view shows no user messages
+
+    panel.handleInput("t");
+    const full = screen();
+    expect(full).toContain("Task: build it");
+    expect(full).toContain("I will read the file first.");
+    expect(full).toContain("custom_tool");
+    expect(full).toContain("── context compacted ──");
+    expect(full).toContain("ctrl+o expand · t progress");
+
+    panel.handleInput("t");
+    expect(screen()).toContain("t transcript");
+    finishChild(h.procs[0], "done", EXIT_CODE_SUCCESS);
+    await settle();
+  });
+
+  it("the full view notes how many items were dropped from the bounded transcript", async () => {
+    await setup({}, NO_STDIN, { agent: "worker", task: "a" });
+    await waitForProcs(h.procs, 1);
+    const events = Array.from({ length: 503 }, (_, i) => ({
+      type: "message_end",
+      message: { role: "user", content: `m${i}` },
+    }));
+    emitChildEvents(h.procs[0], events);
+    panel.handleInput(ENTER);
+    panel.handleInput("t");
+    panel.handleInput("\x1b[H"); // home is not bound; scrolling up reveals the top
+    for (let i = 0; i < 5000; i++) panel.handleInput("\x1b[A");
+    expect(screen()).toContain("… 3 earlier items");
+    finishChild(h.procs[0], "done", EXIT_CODE_SUCCESS);
+    await settle();
+  });
+
+  it("the shortcut opens an overlay whose full view uses pi's built-in tool renderers", async () => {
+    await setup({}, NO_STDIN, { agent: "worker", task: "a" });
+    await waitForProcs(h.procs, 1);
+    emitChildEvents(h.procs[0], [
+      { type: "tool_execution_start", toolCallId: "t1", toolName: "read", args: { path: "src/app.ts" } },
+    ]);
+    let opened: SubagentsPanel | undefined;
+    const custom = vi.fn((factory: (...args: unknown[]) => SubagentsPanel, options: unknown) => {
+      opened = factory(tui, mockTheme, {}, vi.fn());
+      expect(options).toMatchObject({ overlay: true });
+      return Promise.resolve();
+    });
+    const shortcut = h.pi.registerShortcut.mock.calls[0][1] as { handler: (ctx: unknown) => Promise<void> };
+    await shortcut.handler({ mode: "tui", cwd: process.cwd(), ui: { custom } });
+    expect(opened).toBeDefined();
+    const overlay = opened as SubagentsPanel;
+    overlay.handleInput(ENTER);
+    overlay.handleInput("t");
+    expect(overlay.render(WIDTH).join("\n")).toContain("src/app.ts");
+    overlay.dispose();
+    finishChild(h.procs[0], "done", EXIT_CODE_SUCCESS);
+    await settle();
+  });
+
   it("an empty session says so", () => {
     setTestSettings(null);
-    panel = new SubagentsPanel(tui, mockTheme, close);
+    panel = new SubagentsPanel(tui, mockTheme, new TranscriptView(tui, NO_RENDERERS, process.cwd()), close);
     expect(screen()).toContain("No subagents in this session.");
   });
 
