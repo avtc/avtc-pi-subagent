@@ -1,0 +1,176 @@
+// SPDX-License-Identifier: MIT
+// SPDX-FileCopyrightText: 2026 avtc <tarasenkov@gmail.com>
+
+/**
+ * Session-scoped registry of subagent calls and runs.
+ *
+ * Every subagent the session dispatches (foreground or background) is recorded here with a short
+ * per-session id (`s` + a counter for runs, `c` + a counter for calls), so the agent and the user
+ * can refer to it later (list / steer / stop / continue, the panel, reports).
+ *
+ * The registry lives on `globalThis`: a `/reload` re-evaluates this module but keeps the process
+ * (and the subagent child processes) alive, so background runs started before the reload stay
+ * visible and controllable afterwards. The shared process registry (exit cleanup) and the
+ * concurrency gate live here for the same reason — a run that survives a reload must keep its
+ * concurrency slot and stay in the cleanup set.
+ */
+
+import { ConcurrencyGate } from "./concurrency.js";
+import { ProcessRegistry } from "./lifecycle.js";
+import type { IgnoredModelRequest } from "./model-resolution.js";
+import type { ExecutionMode, SingleResult } from "./types.js";
+
+/** Lifecycle of one subagent run. `queued` = not started yet (waiting for a concurrency slot or
+ *  for the previous chain step); `skipped` = a chain step that never ran. */
+export type RunStatus = "queued" | "running" | "completed" | "failed" | "stopped" | "skipped";
+
+/** One subagent session. */
+export interface SubagentRun {
+  readonly id: string;
+  /** The call currently (or last) driving this run. */
+  callId: string;
+  /** Dispatched agent name (including a `-fork` suffix). */
+  readonly agent: string;
+  /** The task as sent (chain steps: after `{previous}` substitution once the step starts). */
+  task: string;
+  /** Requested working directory (`undefined` = the session's cwd). */
+  readonly cwd: string | undefined;
+  /** The child's session file (known before the child starts). */
+  readonly sessionFile: string;
+  readonly isFork: boolean;
+  /** The model the run starts with. */
+  readonly model: string | undefined;
+  readonly modelIgnored: IgnoredModelRequest | undefined;
+  status: RunStatus;
+  readonly background: boolean;
+  /** Live result snapshot (progress, usage, output) — set once the run starts. */
+  result: SingleResult | undefined;
+}
+
+/** One `subagent` tool call (or one `continue`) and the runs it drives. */
+export interface SubagentCall {
+  readonly id: string;
+  readonly mode: ExecutionMode;
+  readonly runIds: string[];
+  readonly background: boolean;
+  state: "active" | "finished" | "abandoned";
+}
+
+/** Fields the dispatcher supplies when it records a run. */
+export interface NewRun {
+  agent: string;
+  task: string;
+  cwd: string | undefined;
+  sessionFile: string;
+  isFork: boolean;
+  model: string | undefined;
+  modelIgnored: IgnoredModelRequest | undefined;
+}
+
+interface RegistryState {
+  version: number;
+  runs: Map<string, SubagentRun>;
+  calls: Map<string, SubagentCall>;
+  runCounter: number;
+  callCounter: number;
+  processes: ProcessRegistry;
+  gate: ConcurrencyGate;
+  /** Concurrency limit source — rebound by every activation (the settings accessor of the
+   *  module instance that is current after a reload). */
+  getLimit: () => number;
+  exitHookInstalled: boolean;
+}
+
+const REGISTRY_KEY = "__piSubagentRunRegistry";
+/** Bumped when the stored shape changes incompatibly; a mismatched record is replaced. */
+const REGISTRY_VERSION = 1;
+
+type GlobalWithRegistry = typeof globalThis & { [REGISTRY_KEY]?: RegistryState };
+
+/** Default limit until an activation binds the settings-backed one. */
+const UNBOUND_LIMIT = Number.MAX_SAFE_INTEGER;
+
+function createState(): RegistryState {
+  const state: RegistryState = {
+    version: REGISTRY_VERSION,
+    runs: new Map(),
+    calls: new Map(),
+    runCounter: 0,
+    callCounter: 0,
+    processes: new ProcessRegistry(),
+    gate: new ConcurrencyGate(() => state.getLimit()),
+    getLimit: () => UNBOUND_LIMIT,
+    exitHookInstalled: false,
+  };
+  return state;
+}
+
+function state(): RegistryState {
+  const g = globalThis as GlobalWithRegistry;
+  let s = g[REGISTRY_KEY];
+  if (!s || s.version !== REGISTRY_VERSION) {
+    s = createState();
+    g[REGISTRY_KEY] = s;
+  }
+  return s;
+}
+
+/** The process-wide child-process registry. Installs (once per process) the exit hook that
+ *  terminates every still-running subagent child. */
+export function sharedProcessRegistry(): ProcessRegistry {
+  const s = state();
+  if (!s.exitHookInstalled) {
+    s.exitHookInstalled = true;
+    process.on("exit", () => state().processes.terminateAll());
+  }
+  return s.processes;
+}
+
+/** The process-wide concurrency gate, its limit read through `getLimit` (rebound per activation). */
+export function sharedGate(getLimit: () => number): ConcurrencyGate {
+  const s = state();
+  s.getLimit = getLimit;
+  return s.gate;
+}
+
+/** Record a new call. */
+export function createCall(mode: ExecutionMode, background: boolean): SubagentCall {
+  const s = state();
+  s.callCounter += 1;
+  const call: SubagentCall = { id: `c${s.callCounter}`, mode, runIds: [], background, state: "active" };
+  s.calls.set(call.id, call);
+  return call;
+}
+
+/** Record a new run under `call` (status `queued`). */
+export function createRun(call: SubagentCall, init: NewRun): SubagentRun {
+  const s = state();
+  s.runCounter += 1;
+  const run: SubagentRun = {
+    id: `s${s.runCounter}`,
+    callId: call.id,
+    ...init,
+    status: "queued",
+    background: call.background,
+    result: undefined,
+  };
+  s.runs.set(run.id, run);
+  call.runIds.push(run.id);
+  return run;
+}
+
+/** @internal Test-only: drop all calls/runs, reset the id counters, and start a fresh gate and
+ *  process registry (the exit hook installed by a previous state stays harmless). */
+export function _resetRunRegistry(): void {
+  (globalThis as GlobalWithRegistry)[REGISTRY_KEY] = createState();
+}
+
+/** @internal Test-only: read a run by id. */
+export function _getRun(id: string): SubagentRun | undefined {
+  return state().runs.get(id);
+}
+
+/** @internal Test-only: read a call by id. */
+export function _getCall(id: string): SubagentCall | undefined {
+  return state().calls.get(id);
+}

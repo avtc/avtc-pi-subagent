@@ -15,7 +15,6 @@ import { randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import { homedir } from "node:os";
 import * as path from "node:path";
-import type { AgentToolResult } from "@earendil-works/pi-agent-core";
 import { Type } from "@earendil-works/pi-ai/compat";
 import type { ExtensionAPI, ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { Container, Text } from "@earendil-works/pi-tui";
@@ -29,10 +28,10 @@ import {
   isVisible,
 } from "./agents.js";
 import { detectIntegrationCollisions, formatCollisionMessage } from "./collision-detection.js";
-import { ConcurrencyGate, getSubagentConcurrency } from "./concurrency.js";
+import { getSubagentConcurrency } from "./concurrency.js";
+import { type DispatchEnv, MAX_PARALLEL_TASKS, planCall, type ResolvedSubagentModel, runCall } from "./dispatch.js";
 import {
   _resetForkGuardDeps,
-  applyForkSuffix,
   buildForkInstruction,
   createForkedTask,
   escapeXml,
@@ -41,10 +40,10 @@ import {
   registerForkToolGuard,
 } from "./fork.js";
 import { _modelResolvers, _promptTransformers } from "./hooks.js";
-import { getParentPid, ParentWatchdog, ProcessRegistry } from "./lifecycle.js";
+import { getParentPid, ParentWatchdog } from "./lifecycle.js";
 import { log, NO_ERROR } from "./log.js";
 import { type AllowedModels, checkRequestedModel, computeAllowedModels, modelRef } from "./model-allowlist.js";
-import { type IgnoredModelRequest, type ModelResolverHook, resolveModelLayered } from "./model-resolution.js";
+import { type ModelResolverHook, resolveModelLayered } from "./model-resolution.js";
 import {
   _resetFs,
   _resetSpawn,
@@ -52,10 +51,7 @@ import {
   _setSpawn,
   findAgentByName,
   getSubagentSessionFile,
-  mapWithConcurrencyLimit,
-  NO_STEP,
   type RunSingleAgentOptions,
-  runSingleAgent,
 } from "./process-runner.js";
 import {
   COLLAPSED_TOOL_COUNT_SINGLE,
@@ -98,6 +94,7 @@ import {
   truncateTask,
   truncateThemedLine,
 } from "./rendering.js";
+import { _resetRunRegistry, sharedGate, sharedProcessRegistry } from "./run-registry.js";
 import { _resetGetSubagentSettings, getSubagentSettings, initSubagentSettings } from "./settings-ui.js";
 import {
   _resetSkillResolution,
@@ -124,12 +121,13 @@ import { isResultError } from "./types.js";
 const WIRED_KEY = "__avtcPiSubagentWired";
 type GlobalWithWired = typeof globalThis & { [WIRED_KEY]?: boolean };
 
-const MAX_PARALLEL_TASKS = 16;
-
 /** Sentinel for buildDescription/refreshToolDescription's optional injected-discovery argument:
  *  pass this (not a bare `undefined`) at factory time when there is no discovery to inject (the
  *  function then discovers fresh). Named per the no-bare-literals convention. */
 const NO_DISCOVERY_INJECTION: AgentDiscoveryResult | undefined = undefined;
+
+/** planCall background flag for a call whose results are returned inline. */
+const FOREGROUND = false;
 
 /** Sentinel for buildDescription: no selectable-model list to announce. */
 const NO_SELECTABLE_MODELS: AllowedModels = null;
@@ -269,12 +267,6 @@ function subagentParamsFor(withModel: boolean): typeof SubagentParams {
 
 // ── Internal helpers ───────────────────────────────────────────────────────
 
-/** Check if an agent is eligible for fork-duplication in new+fork mode.
- * Convention: any agent whose name contains "review" is considered a review agent. */
-function isForkableAgent(agentName: string): boolean {
-  return agentName.includes("review");
-}
-
 /** Best-effort error message from a failed result: errorMessage, then stderr, then output, then a placeholder.
  *  Sanitized at this consumption boundary (the single point where stderr becomes operator-visible): the
  *  raw stderr pipe accumulates unsanitized during the run and is only surfaced here for error results.
@@ -397,14 +389,6 @@ _gt.__piSubagentExtState = _gt.__piSubagentExtState ?? {
 };
 const _state = _gt.__piSubagentExtState;
 
-/** Track the active ProcessRegistry for the process-exit cleanup listener. The factory can be
- *  invoked many times (once in production, repeatedly across test files), but only ONE exit
- *  listener may be registered — otherwise repeated factory calls stack listeners and trigger
- *  Node's MaxListenersExceededWarning. The single listener terminates the most-recent registry
- *  (prior factory calls' registries are from completed work with no live spawns). */
-let _activeRegistry: ProcessRegistry | null = null;
-let _exitListenerRegistered = false;
-
 /** Reset module state вЂ” called on test cleanup. */
 export function _resetExtensionState(): void {
   for (const unsub of _state.unsubs) unsub();
@@ -469,13 +453,6 @@ function formatVisibleAgentList(agents: AgentConfig[], hiddenGlobs: string[], di
     .join(", ");
 }
 
-/** The model a subagent runs with (after the frontmatter / parent fallback) and, when the agent
- *  requested a different one, why the request was not used. */
-interface ResolvedSubagentModel {
-  model: string | undefined;
-  ignored: IgnoredModelRequest | undefined;
-}
-
 /** Context fields the model-allowlist helpers read (a subset of the tool / event context). */
 interface ModelContext {
   modelRegistry?: { getAvailable(): ReadonlyArray<{ provider: string; id: string }> };
@@ -521,22 +498,15 @@ export default function subagentExtension(pi: ExtensionAPI): void {
   // Register fork tool guard (restricts tools in forked sessions)
   registerForkToolGuard(pi);
 
-  const registry = new ProcessRegistry();
-  const gate = new ConcurrencyGate(getSubagentConcurrency);
+  // Shared on globalThis so runs that outlive a /reload keep their concurrency slot and stay in
+  // the process-exit cleanup set (which terminates any still-running subagent child).
+  const registry = sharedProcessRegistry();
+  const gate = sharedGate(getSubagentConcurrency);
 
   // Parent PID watchdog: self-terminate if parent dies (prevents orphaned subagents)
   const parentPid = getParentPid();
   const watchdog = parentPid ? new ParentWatchdog(parentPid, (msg) => log.info(msg)) : null;
   watchdog?.start();
-
-  // Process-exit cleanup: terminate any orphaned subagents. Registered ONCE per process
-  // (idempotent) so repeated factory invocations across test files don't stack listeners and
-  // trip Node's MaxListenersExceededWarning. The listener terminates the most-recent registry.
-  _activeRegistry = registry;
-  if (!_exitListenerRegistered) {
-    _exitListenerRegistered = true;
-    process.on("exit", () => _activeRegistry?.terminateAll());
-  }
 
   /**
    * Build the tool description listing all currently-discoverable agents.
@@ -603,10 +573,12 @@ export default function subagentExtension(pi: ExtensionAPI): void {
       const buildRunOptions = (
         resolved: ResolvedSubagentModel,
         forkSessionFile: string | undefined,
+        sessionFile: string,
       ): RunSingleAgentOptions => ({
         modelOverride: resolved.model,
         modelIgnored: resolved.ignored,
         forkSessionFile,
+        sessionFile,
         parentModel,
         contextWindow: resolveContextWindow(resolved.model, ctx.modelRegistry),
         transformPrompt: async (sp, transformCtx) => {
@@ -618,11 +590,6 @@ export default function subagentExtension(pi: ExtensionAPI): void {
         hiddenAgentGlobs: hiddenGlobs,
       });
 
-      const hasChain = (params.chain?.length ?? 0) > 0;
-      const hasTasks = (params.tasks?.length ?? 0) > 0;
-      const hasSingle = Boolean(params.agent && params.task);
-      const modeCount = Number(hasChain) + Number(hasTasks) + Number(hasSingle);
-
       const makeDetails =
         (mode: "single" | "parallel" | "chain") =>
         (results: SingleResult[]): SubagentDetails => ({
@@ -630,19 +597,6 @@ export default function subagentExtension(pi: ExtensionAPI): void {
           projectAgentsDir: discovery.projectAgentsDir,
           results,
         });
-
-      if (modeCount !== 1) {
-        const available = formatVisibleAgentList(agents, hiddenGlobs, disabledGlobs);
-        return {
-          content: [
-            {
-              type: "text",
-              text: `Invalid parameters. Provide exactly one mode.\nAvailable agents: ${available}`,
-            },
-          ],
-          details: makeDetails("single")([]),
-        };
-      }
 
       // --- Fork session file resolution ---
       // Uses PI_SUBAGENT_FORK_MODE env var set by orchestrator.
@@ -728,234 +682,88 @@ export default function subagentExtension(pi: ExtensionAPI): void {
         return { model: layered.model ?? frontmatterModel ?? parentModel, ignored: layered.ignored };
       };
 
-      // --- Chain mode ---
-      if (params.chain && params.chain.length > 0) {
-        const results: SingleResult[] = [];
-        let previousOutput = "";
-        const forkMode = process.env.PI_SUBAGENT_FORK_MODE;
-        const callModel = params.model;
-        // Resolve every step's model up front so the models are known at dispatch time.
-        const steps = params.chain.map((step) => {
-          const agentName = applyForkSuffix(step.agent, forkMode);
-          return { step, agentName, resolved: resolveModelForAgent(agentName, step.model ?? callModel) };
-        });
+      const env: DispatchEnv = {
+        cwd: ctx.cwd,
+        agents,
+        runId,
+        projectAgentsDir: discovery.projectAgentsDir,
+        processes: registry,
+        gate,
+        resolveModel: resolveModelForAgent,
+        resolveForkSessionFile: (agentName, step) => resolveForkSessionFile(agentName, runId, step),
+        runOptions: buildRunOptions,
+      };
 
-        for (let i = 0; i < steps.length; i++) {
-          const { step, agentName: chainAgentName, resolved: chainResolved } = steps[i];
-          const taskWithContext = step.task.replace(/\{previous\}/g, previousOutput);
-
-          const chainUpdate = onUpdate
-            ? (partial: AgentToolResult<SubagentDetails>) => {
-                if (signal?.aborted) return;
-                const currentResult = partial.details?.results[0];
-                if (currentResult) {
-                  const allResults = [...results, currentResult];
-                  onUpdate({
-                    content: partial.content,
-                    details: makeDetails("chain")(allResults),
-                  });
-                }
-              }
-            : undefined;
-
-          const result = await runSingleAgent(
-            ctx.cwd,
-            agents,
-            chainAgentName,
-            taskWithContext,
-            step.cwd,
-            i + 1,
-            signal,
-            chainUpdate,
-            makeDetails("chain"),
-            registry,
-            gate,
-            runId,
-            buildRunOptions(chainResolved, await resolveForkSessionFile(chainAgentName, runId, i + 1)),
-          );
-
-          results.push(result);
-
-          const isError = isResultError(result);
-          if (isError) {
-            const errorMsg = resultErrorMessage(result);
-            return {
-              content: [{ type: "text", text: `Chain stopped at step ${i + 1} (${chainAgentName}): ${errorMsg}` }],
-              details: makeDetails("chain")(results),
-              isError: true,
-            };
-          }
-          previousOutput = result.output || "";
-        }
+      const outcome = await planCall(params, env, FOREGROUND);
+      if (outcome.kind === "invalid-mode") {
+        const available = formatVisibleAgentList(agents, hiddenGlobs, disabledGlobs);
         return {
-          content: [{ type: "text", text: results[results.length - 1].output || "(no output)" }],
-          details: makeDetails("chain")(results),
+          content: [
+            {
+              type: "text",
+              text: `Invalid parameters. Provide exactly one mode.\nAvailable agents: ${available}`,
+            },
+          ],
+          details: makeDetails("single")([]),
+        };
+      }
+      if (outcome.kind === "too-many") {
+        return {
+          content: [
+            {
+              type: "text",
+              text: `Too many parallel tasks (${outcome.count}). Max is ${MAX_PARALLEL_TASKS}.`,
+            },
+          ],
+          details: makeDetails("parallel")([]),
         };
       }
 
-      // --- Shared parallel task execution ---
-      const runParallelTasks = async (
-        tasks: { agent: string; task: string; cwd?: string; model?: string }[],
-        callModel: string | undefined,
-      ): Promise<{ results: SingleResult[]; allResults: SingleResult[] }> => {
-        const allResults: SingleResult[] = new Array(tasks.length);
-        for (let i = 0; i < tasks.length; i++) {
-          allResults[i] = createPlaceholderResult({
-            agent: tasks[i].agent,
-            task: tasks[i].task,
-            exitCode: -1,
-          });
-        }
+      const { plan } = outcome;
+      const results = await runCall(plan, env, signal, onUpdate);
 
-        const emitParallelUpdate = () => {
-          if (signal?.aborted) return;
-          if (onUpdate) {
-            const running = allResults.filter((r) => r.exitCode === -1).length;
-            const done = allResults.filter((r) => r.exitCode !== -1).length;
-            onUpdate({
-              content: [{ type: "text", text: `Parallel: ${done}/${allResults.length} done, ${running} running...` }],
-              details: makeDetails("parallel")([...allResults]),
-            });
-          }
-        };
-
-        const results = await mapWithConcurrencyLimit(tasks, tasks.length, async (t, index) => {
-          const parallelResolved = resolveModelForAgent(t.agent, t.model ?? callModel);
-          const result = await runSingleAgent(
-            ctx.cwd,
-            agents,
-            t.agent,
-            t.task,
-            t.cwd,
-            NO_STEP,
-            signal,
-            (partial) => {
-              if (partial.details?.results[0]) {
-                allResults[index] = partial.details.results[0];
-                emitParallelUpdate();
-              }
-            },
-            makeDetails("parallel"),
-            registry,
-            gate,
-            runId,
-            buildRunOptions(parallelResolved, await resolveForkSessionFile(t.agent, runId, index)),
-          );
-          allResults[index] = result;
-          emitParallelUpdate();
-          return result;
-        });
-
-        return { results, allResults };
-      };
-
-      // --- Parallel mode ---
-      if (params.tasks && params.tasks.length > 0) {
-        // Auto-duplicate tasks for new+fork mode.
-        // Creates a forked copy of each forkable base agent, running both fresh and forked variants.
-        let effectiveTasks = params.tasks;
-        const forkMode = process.env.PI_SUBAGENT_FORK_MODE;
-        if (forkMode === "new+fork") {
-          const existingAgentNames = new Set(params.tasks.map((t) => t.agent));
-          const forkedDuplicates = params.tasks
-            .filter(
-              (t) =>
-                !t.agent.endsWith(getForkAgentSuffix()) &&
-                !existingAgentNames.has(t.agent + getForkAgentSuffix()) &&
-                isForkableAgent(t.agent),
-            )
-            .map((t) => ({ ...t, ...createForkedTask(t.agent, t.task, t.cwd) }));
-          effectiveTasks = [...params.tasks, ...forkedDuplicates];
-        }
-
-        // In plain "fork" mode, suffix every task's agent name so it encodes fork-ness
-        // (config *-fork globs route to fork-safe models). No-op in new+fork (above)
-        // or when fork mode is unset. Name-only — the task/report content is untouched.
-        if (forkMode === "fork") {
-          effectiveTasks = effectiveTasks.map((t) => ({ ...t, agent: applyForkSuffix(t.agent, forkMode) }));
-        }
-
-        if (effectiveTasks.length > MAX_PARALLEL_TASKS)
+      if (plan.call.mode === "chain") {
+        const last = results[results.length - 1];
+        if (isResultError(last)) {
           return {
             content: [
               {
                 type: "text",
-                text: `Too many parallel tasks (${effectiveTasks.length}). Max is ${MAX_PARALLEL_TASKS}.`,
+                text: `Chain stopped at step ${results.length} (${last.agent}): ${resultErrorMessage(last)}`,
               },
             ],
-            details: makeDetails("parallel")([]),
-          };
-
-        const { results } = await runParallelTasks(effectiveTasks, params.model);
-
-        return buildParallelSummary(results, makeDetails);
-      }
-
-      // --- Single mode ---
-      if (params.agent && params.task) {
-        const forkMode = process.env.PI_SUBAGENT_FORK_MODE;
-        const singleAgentName = applyForkSuffix(params.agent, forkMode);
-        const singleAgentTask = params.task;
-
-        // Auto-duplicate for new+fork mode: convert single review agent
-        // dispatch into a 2-task parallel dispatch (base + fork).
-        if (forkMode === "new+fork" && !params.agent.endsWith(getForkAgentSuffix()) && isForkableAgent(params.agent)) {
-          const forked = createForkedTask(params.agent, params.task, params.cwd);
-          const parallelTasks = [
-            { agent: singleAgentName, task: singleAgentTask, cwd: params.cwd },
-            { agent: forked.agent, task: forked.task, cwd: forked.cwd },
-          ];
-          const { results } = await runParallelTasks(parallelTasks, params.model);
-
-          return buildParallelSummary(results, makeDetails);
-        }
-
-        const singleResolved = resolveModelForAgent(singleAgentName, params.model);
-
-        const result = await runSingleAgent(
-          ctx.cwd,
-          agents,
-          singleAgentName,
-          singleAgentTask,
-          params.cwd,
-          NO_STEP,
-          signal,
-          onUpdate,
-          makeDetails("single"),
-          registry,
-          gate,
-          runId,
-          buildRunOptions(singleResolved, await resolveForkSessionFile(singleAgentName, runId, NO_STEP)),
-        );
-
-        const stableDetails = {
-          ...makeDetails("single")([result]),
-          status: isResultError(result) ? ("failed" as const) : ("completed" as const),
-          agent: result.agent,
-          task: result.task,
-          result: result.output || "",
-          filesChanged: result.filesChanged,
-          testsRan: result.testsRan,
-        };
-        const isError = isResultError(result);
-        if (isError) {
-          const errorMsg = resultErrorMessage(result);
-          return {
-            content: [{ type: "text", text: `Agent ${result.stopReason || "failed"}: ${errorMsg}` }],
-            details: stableDetails,
+            details: makeDetails("chain")(results),
             isError: true,
           };
         }
         return {
-          content: [{ type: "text", text: result.output || "(no output)" }],
-          details: stableDetails,
+          content: [{ type: "text", text: last.output || "(no output)" }],
+          details: makeDetails("chain")(results),
         };
       }
 
-      const available = formatVisibleAgentList(agents, hiddenGlobs, disabledGlobs);
+      if (plan.call.mode === "parallel") return buildParallelSummary(results, makeDetails);
+
+      const result = results[0];
+      const stableDetails = {
+        ...makeDetails("single")([result]),
+        status: isResultError(result) ? ("failed" as const) : ("completed" as const),
+        agent: result.agent,
+        task: result.task,
+        result: result.output || "",
+        filesChanged: result.filesChanged,
+        testsRan: result.testsRan,
+      };
+      if (isResultError(result)) {
+        return {
+          content: [{ type: "text", text: `Agent ${result.stopReason || "failed"}: ${resultErrorMessage(result)}` }],
+          details: stableDetails,
+          isError: true,
+        };
+      }
       return {
-        content: [{ type: "text", text: `Invalid parameters. Available agents: ${available}` }],
-        details: makeDetails("single")([]),
+        content: [{ type: "text", text: result.output || "(no output)" }],
+        details: stableDetails,
       };
     },
 
@@ -1174,6 +982,7 @@ export function _resetAllTestHooks(): void {
   // drives session_start indirectly leaves _validatedPolicy stale for the next test.
   _resetToolEnforcementState();
   _resetForkGuardDeps();
+  _resetRunRegistry();
   // Reset hook arrays
   _promptTransformers.length = 0;
   _modelResolvers.length = 0;

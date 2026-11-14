@@ -1263,6 +1263,7 @@ describe("processLine event routing", () => {
     expect(r.progress.status).toBe("failed");
 
     // --- clean case ---
+    spawnMock.mockClear(); // so waitForSpawn waits for THIS call's spawn
     proc = createFakeProcess();
     spawnMock.mockReturnValue(proc);
     resultPromise = tool.execute("call-2", { agent: "worker", task: "t2" }, undefined, vi.fn(), ctx);
@@ -1286,6 +1287,7 @@ describe("processLine event routing", () => {
     expect(r.progress.status).toBe("completed");
 
     // --- aborted stopReason case ---
+    spawnMock.mockClear(); // so waitForSpawn waits for THIS call's spawn
     proc = createFakeProcess();
     spawnMock.mockReturnValue(proc);
     resultPromise = tool.execute("call-3", { agent: "worker", task: "t3" }, undefined, vi.fn(), ctx);

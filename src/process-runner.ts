@@ -233,6 +233,8 @@ export interface RunSingleAgentOptions {
   modelIgnored?: IgnoredModelRequest;
   /** Fork session file path (set when fork mode is used). */
   forkSessionFile?: string;
+  /** Session file for a fresh run, prepared by the dispatcher (computed here when absent). */
+  sessionFile?: string;
   /** Parent session model (for fork fallback). */
   parentModel?: string;
   /** Context window resolved from model registry. */
@@ -304,6 +306,7 @@ export async function runSingleAgent(
     modelOverride,
     modelIgnored,
     forkSessionFile,
+    sessionFile: plannedSessionFile,
     parentModel,
     contextWindow,
     transformPrompt,
@@ -374,7 +377,8 @@ export async function runSingleAgent(
   // Always pass --session so subagent sessions land in ~/.pi/agent/subagent-sessions/
   // instead of the parent session directory (prevents OOM from /resume).
   // Fork sessions use the branched session file; regular sessions get a dedicated path.
-  const sessionFile = forkSessionFile ?? getSubagentSessionFile(defaultCwd, runId, agentName, step);
+  const sessionFile =
+    forkSessionFile ?? plannedSessionFile ?? getSubagentSessionFile(defaultCwd, runId, agentName, step);
   args.push("--session", sessionFile);
 
   // Fork mode: skip --extension to match parent session's system prompt for LLM cache
