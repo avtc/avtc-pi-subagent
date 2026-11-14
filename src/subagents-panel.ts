@@ -7,25 +7,35 @@
  * view the user can stop a run; from the detail view also steer it (RPC, while running).
  */
 
-import { type Component, Input, matchesKey, type TUI, truncateToWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
+import {
+  type Component,
+  Input,
+  matchesKey,
+  type TUI,
+  type TuiMouseEvent,
+  type TuiMouseEventResult,
+  truncateToWidth,
+  visibleWidth,
+  wrapTextWithAnsi,
+} from "@earendil-works/pi-tui";
 import { isTerminal } from "./dispatch.js";
 import { createPlaceholderResult } from "./progress-tracking.js";
 import {
-  aggregateUsage,
   CHILD_DEPTH,
-  classifyResults,
   DEFAULT_DEPTH,
   DEFAULT_PARENT_PREFIX,
-  getTotalElapsedMs,
   HEADER_VISIBLE,
+  multiAgentHeaderParts,
   NO_COLLAPSED_TOOL_LIMIT,
-  pushAggregateIoParts,
+  pushUsageParts,
   renderAgentProgress,
   renderCompactAgentProgress,
+  runElapsedMs,
 } from "./rendering.js";
 import {
   getRun,
   listCalls,
+  listRuns,
   onRegistryChange,
   type RunStatus,
   runsOf,
@@ -41,10 +51,15 @@ const REFRESH_MS = 1_000;
 const FLASH_MS = 2_500;
 /** Share of the terminal height the panel may use (matches the overlay's maxHeight). */
 const HEIGHT_SHARE = 0.85;
-/** Lines used by the title, the two separators, and the footer. */
-const CHROME_LINES = 4;
+/** Frame lines around the body and the footer: top border (with the title), separator, bottom border. */
+const FRAME_LINES = 3;
+/** Columns the frame takes from each line: `│ ` and ` │`. */
+const FRAME_COLUMNS = 4;
+/** Columns of the selection marker in front of each list row. */
+const MARKER_COLUMNS = 2;
 const MIN_BODY_LINES = 4;
 const EXPANDED = true;
+const QUEUED_SUFFIX = " · queued";
 
 /** Map a run status to the progress status the renderers understand. */
 function progressStatus(status: RunStatus): AgentProgress["status"] {
@@ -59,24 +74,20 @@ function displayResult(run: SubagentRun): SingleResult {
   // A started child that has not streamed anything yet still renders as running.
   const live = run.result && run.status !== "skipped" ? base.progress.status : progressStatus(run.status);
   const status = run.status === "running" && live === "pending" ? "running" : live;
-  return { ...base, progress: { ...base.progress, status, label: run.id } };
+  // A run that never started has no elapsed time.
+  const startTime = run.result ? base.startTime : undefined;
+  return { ...base, startTime, progress: { ...base.progress, status, label: run.id } };
 }
 
 function callHeader(call: SubagentCall, runs: SubagentRun[], theme: ThemeLike): string {
-  const results = runs.map(displayResult);
-  const { successCount, failCount, isRunning } = classifyResults(results);
-  const icon = isRunning
-    ? theme.fg("accent", "▶")
-    : failCount > 0
-      ? theme.fg("warning", "◐")
-      : theme.fg("success", "✓");
-  const parts = [
-    `${icon} ${theme.fg("toolTitle", theme.bold(call.mode))}`,
-    theme.fg("accent", `${successCount}/${runs.length}`),
-  ];
-  pushAggregateIoParts(parts, aggregateUsage(results), getTotalElapsedMs(results), theme);
+  const parts = multiAgentHeaderParts(runs.map(displayResult), call.mode, theme);
   parts.push(theme.fg("dim", call.id), theme.fg("dim", call.background ? "background" : "foreground"));
   return parts.join(" · ");
+}
+
+/** Whether anything shown can change without a registry event (live progress, elapsed time). */
+function anyRunning(): boolean {
+  return listRuns().some((run) => run.status === "running");
 }
 
 /** A run row of the list, keyed by call + run (a continued run is listed under each call). */
@@ -112,6 +123,8 @@ export class SubagentsPanel implements Component {
   private listScroll = 0;
   private detailRunId: string | null = null;
   private detailScroll = 0;
+  /** Body height of the last render (the page size for PgUp / PgDn). */
+  private bodyRows = MIN_BODY_LINES;
   private following = true;
   private confirmStop: string | null = null;
   private steerInput: Input | null = null;
@@ -125,7 +138,9 @@ export class SubagentsPanel implements Component {
     private readonly transcriptView: TranscriptView,
     private readonly close: () => void,
   ) {
-    this.timer = setInterval(() => this.tui.requestRender(), REFRESH_MS);
+    this.timer = setInterval(() => {
+      if (anyRunning() || this.flash) this.tui.requestRender();
+    }, REFRESH_MS);
     this.timer.unref?.();
     this.unsubscribe = onRegistryChange(() => this.tui.requestRender());
   }
@@ -139,17 +154,22 @@ export class SubagentsPanel implements Component {
 
   // ── rendering ────────────────────────────────────────────────────────────
 
-  private bodyHeight(): number {
-    return Math.max(MIN_BODY_LINES, Math.floor(this.tui.terminal.rows * HEIGHT_SHARE) - CHROME_LINES);
-  }
-
   render(width: number): string[] {
     const t = this.theme;
-    const clip = (line: string) => truncateToWidth(line, width);
-    const separator = t.fg("dim", "─".repeat(Math.max(1, width)));
-    const body = this.view === "detail" ? this.renderDetail(width) : this.renderList(width);
-    const footer = this.footer(width);
-    return [clip(t.fg("toolTitle", t.bold("Subagents"))), separator, ...body.map(clip), separator, ...footer.map(clip)];
+    const inner = Math.max(1, width - FRAME_COLUMNS);
+    const footer = this.footer(inner);
+    const available = Math.floor(this.tui.terminal.rows * HEIGHT_SHARE) - FRAME_LINES - footer.length;
+    this.bodyRows = Math.max(MIN_BODY_LINES, available);
+    const body = this.view === "detail" ? this.renderDetail(inner) : this.renderList(inner);
+    const border = (text: string) => t.fg("border", text);
+    const row = (line: string) => {
+      const clipped = truncateToWidth(line, inner);
+      return `${border("│")} ${clipped}${" ".repeat(Math.max(0, inner - visibleWidth(clipped)))} ${border("│")}`;
+    };
+    const title = ` ${t.fg("toolTitle", t.bold("Subagents"))} `;
+    const top = `${border("╭─")}${title}${border(`${"─".repeat(Math.max(0, width - 3 - visibleWidth(title)))}╮`)}`;
+    const rule = (left: string, right: string) => border(`${left}${"─".repeat(Math.max(0, width - 2))}${right}`);
+    return [truncateToWidth(top, width), ...body.map(row), rule("├", "┤"), ...footer.map(row), rule("╰", "╯")];
   }
 
   private listEntries(width: number): { lines: string[]; entries: ListEntry[] } {
@@ -162,13 +182,17 @@ export class SubagentsPanel implements Component {
       if (lines.length > 0) lines.push("");
       lines.push(callHeader(call, runs, this.theme));
       runs.forEach((run, i) => {
+        const rowWidth = Math.max(1, width - MARKER_COLUMNS);
+        const suffix = run.status === "queued" ? this.theme.fg("dim", QUEUED_SUFFIX) : "";
         const rendered = renderCompactAgentProgress(
           displayResult(run),
           this.theme,
           CHILD_DEPTH,
           i === runs.length - 1,
           DEFAULT_PARENT_PREFIX,
-        ).render(width - 2);
+          Math.max(1, rowWidth - visibleWidth(suffix)),
+        ).render(rowWidth);
+        if (suffix && rendered.length > 0) rendered[0] = `${rendered[0].trimEnd()}${suffix}`;
         const shown = isTerminal(run) ? rendered.slice(0, 1) : rendered;
         const key = rowKey(call, run);
         const marker = key === selected ? this.theme.fg("accent", "› ") : "  ";
@@ -184,7 +208,7 @@ export class SubagentsPanel implements Component {
   private renderList(width: number): string[] {
     const { lines, entries } = this.listEntries(width);
     if (entries.length === 0) return [this.theme.fg("dim", "No subagents in this session.")];
-    const height = this.bodyHeight();
+    const height = this.bodyRows;
     const focus = (entries.find((e) => e.key === this.selectedKey) ?? entries[0]).firstLine;
     if (focus < this.listScroll) this.listScroll = focus;
     if (focus >= this.listScroll + height) this.listScroll = focus - height + 1;
@@ -221,14 +245,28 @@ export class SubagentsPanel implements Component {
     ) {
       lines.push(this.theme.fg("dim", "Waiting for the session to start…"));
     }
-    const height = this.bodyHeight();
+    const height = this.bodyRows;
     const maxScroll = Math.max(0, lines.length - height);
     if (this.following) this.detailScroll = maxScroll;
     this.detailScroll = Math.max(0, Math.min(this.detailScroll, maxScroll));
     return lines.slice(this.detailScroll, this.detailScroll + height);
   }
 
+  /** The run's usage so far, pinned above the detail footer (the expanded header freezes its
+   *  stats while the run is running, and never shows cache reads or cost). */
+  private statsLines(): string[] {
+    const result = this.view === "detail" ? this.detailRun()?.result : undefined;
+    if (!result) return [];
+    const parts: string[] = [];
+    pushUsageParts(parts, result, runElapsedMs(result), this.theme);
+    return parts.length > 0 ? [parts.join(" · ")] : [];
+  }
+
   private footer(width: number): string[] {
+    return [...this.statsLines(), ...this.hintLines(width)];
+  }
+
+  private hintLines(width: number): string[] {
     const t = this.theme;
     if (this.steerInput) {
       return [...this.steerInput.render(width), t.fg("dim", "enter send · esc cancel")];
@@ -241,7 +279,7 @@ export class SubagentsPanel implements Component {
     }
     if (this.view === "list") return [t.fg("dim", "↑↓ select · enter open · x stop · esc close")];
     const run = this.detailRun();
-    const hints = [this.following ? "following" : "paused — end to follow", "↑↓ PgUp PgDn scroll"];
+    const hints = [this.following ? "following" : "paused — end to follow", "↑↓ PgUp PgDn Home End scroll"];
     if (this.detailMode === "full") hints.push("ctrl+o expand", "t progress");
     else hints.push("t transcript");
     if (run && this.canSteer(run)) hints.push("s steer");
@@ -273,6 +311,14 @@ export class SubagentsPanel implements Component {
     const current = this.selectedKey ? keys.indexOf(this.selectedKey) : 0;
     const next = Math.max(0, Math.min(keys.length - 1, (current < 0 ? 0 : current) + delta));
     this.selectedKey = keys[next];
+  }
+
+  /** Mouse wheel (pi's fullscreen mode reports it): scroll the detail view, move the list selection. */
+  handleMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {
+    if (event.type !== "wheel" || !event.wheelDelta) return undefined;
+    if (this.view === "list") this.moveSelection(Math.sign(event.wheelDelta));
+    else this.scrollBy(event.wheelDelta);
+    return { handled: true };
   }
 
   private stop(runId: string): void {
@@ -334,6 +380,8 @@ export class SubagentsPanel implements Component {
     }
     if (matchesKey(data, "up")) this.moveSelection(-1);
     else if (matchesKey(data, "down")) this.moveSelection(1);
+    else if (matchesKey(data, "home")) this.moveSelection(-listedKeys().length);
+    else if (matchesKey(data, "end")) this.moveSelection(listedKeys().length);
     else if (matchesKey(data, "enter")) {
       const runId = this.selectedRunId();
       if (runId) {
@@ -354,13 +402,16 @@ export class SubagentsPanel implements Component {
       this.detailRunId = null;
       return;
     }
-    const page = Math.max(1, this.bodyHeight() - 1);
+    const page = Math.max(1, this.bodyRows - 1);
     if (matchesKey(data, "up")) this.scrollBy(-1);
     else if (matchesKey(data, "down")) this.scrollBy(1);
     else if (matchesKey(data, "pageUp")) this.scrollBy(-page);
     else if (matchesKey(data, "pageDown")) this.scrollBy(page);
     else if (matchesKey(data, "end")) this.following = true;
-    else if (matchesKey(data, "t")) this.detailMode = this.detailMode === "full" ? "progress" : "full";
+    else if (matchesKey(data, "home")) {
+      this.following = false;
+      this.detailScroll = 0;
+    } else if (matchesKey(data, "t")) this.detailMode = this.detailMode === "full" ? "progress" : "full";
     else if (matchesKey(data, "ctrl+o") && this.detailMode === "full") this.transcriptView.toggleExpanded();
     else if (matchesKey(data, "s") && this.canSteer(run)) this.startSteer(run);
     else if (matchesKey(data, "x")) {

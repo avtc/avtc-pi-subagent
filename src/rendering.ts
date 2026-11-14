@@ -194,6 +194,26 @@ export function pushContextParts(
   if (p.status === "failed" && r.stopReason) parts.push(theme.fg("error", `[${r.stopReason}]`));
 }
 
+/** Elapsed time of a run so far (or in total once it ended); undefined before it started. */
+export function runElapsedMs(r: SingleResult): number | undefined {
+  return r.startTime ? (r.endTime ?? Date.now()) - r.startTime : undefined;
+}
+
+/** Push every usage stat of a run in the collapsed-header format: turns + tools, input + output,
+ *  cache reads, cost, context, elapsed (and the stop reason of a failed run). */
+export function pushUsageParts(
+  parts: string[],
+  r: SingleResult,
+  elapsedMs: number | undefined,
+  theme: ThemeLike,
+): void {
+  const p = r.progress;
+  pushTurnsToolsAndIo(parts, r, p, theme);
+  if (r.usage.cacheRead) parts.push(theme.fg("dim", `R${formatTokens(r.usage.cacheRead)}`));
+  if (r.usage.cost) parts.push(theme.fg("dim", `$${r.usage.cost.toFixed(4)}`));
+  pushContextParts(parts, r, p, elapsedMs, theme);
+}
+
 /**
  * Push the "turns + tools" and "input + output" stat parts in the shared header format.
  * Both the compact and full renderers build these identical aggregates, so they live here once.
@@ -526,11 +546,12 @@ export function renderCompactAgentProgress(
   depth: number,
   isLastChild: boolean,
   parentPrefix: string,
+  maxWidth: number,
 ): Container {
   const container = new Container();
-  const termWidth = getTermWidth();
+  const termWidth = maxWidth;
   const p = r.progress;
-  const elapsedMs = r.startTime ? (r.endTime ?? Date.now()) - r.startTime : undefined;
+  const elapsedMs = runElapsedMs(r);
 
   // Build tree-line prefix for this depth level
   const branch = depth === 0 ? "" : isLastChild ? "└ " : "├ ";
@@ -566,10 +587,7 @@ export function renderCompactAgentProgress(
   const taskIdx = r.task ? parts.length : -1;
   if (r.task) parts.push(TASK_PLACEHOLDER);
   if (r.model) parts.push(theme.fg("dim", r.model));
-  pushTurnsToolsAndIo(parts, r, p, theme);
-  if (r.usage.cacheRead) parts.push(theme.fg("dim", `R${formatTokens(r.usage.cacheRead)}`));
-  if (r.usage.cost) parts.push(theme.fg("dim", `$${r.usage.cost.toFixed(4)}`));
-  pushContextParts(parts, r, p, elapsedMs, theme);
+  pushUsageParts(parts, r, elapsedMs, theme);
 
   // Truncate task to fit: iteratively shrink until the full header line fits termWidth
   if (taskIdx >= 0) {
@@ -625,7 +643,14 @@ export function renderCompactAgentProgress(
     const child = nestedChildren[i];
     const childIsLast = i === nestedChildren.length - 1;
     const childResult = childToResult(child);
-    const childContainer = renderCompactAgentProgress(childResult, theme, depth + 1, childIsLast, nestedPrefix);
+    const childContainer = renderCompactAgentProgress(
+      childResult,
+      theme,
+      depth + 1,
+      childIsLast,
+      nestedPrefix,
+      maxWidth,
+    );
     container.addChild(childContainer);
   }
 
@@ -656,13 +681,13 @@ export function renderAgentProgress(
 ): Container {
   // Compact mode: delegate to 3-line renderer when not expanded
   if (renderConfig.mode === "compact" && !expanded) {
-    return renderCompactAgentProgress(r, theme, depth, DEFAULT_IS_LAST_CHILD, DEFAULT_PARENT_PREFIX);
+    return renderCompactAgentProgress(r, theme, depth, DEFAULT_IS_LAST_CHILD, DEFAULT_PARENT_PREFIX, getTermWidth());
   }
 
   const container = new Container();
   const indent = "  ".repeat(depth);
   const p = r.progress;
-  const elapsedMs = r.startTime ? (r.endTime ?? Date.now()) - r.startTime : undefined;
+  const elapsedMs = runElapsedMs(r);
 
   // Header line — same style as compact: icon · agent · model · stats
   // Use static ▶ for running (no animated spinner in full rendering — causes scroll issues)
@@ -934,6 +959,21 @@ export function renderResultImpl(
   return container;
 }
 
+/** Parts of the collapsed multi-agent header: status icon + mode, completed/total, aggregate
+ *  input/output and elapsed time. */
+export function multiAgentHeaderParts(results: SingleResult[], modeLabel: string, theme: ThemeLike): string[] {
+  const { successCount, failCount, isRunning } = classifyResults(results);
+  const topIcon = isRunning
+    ? theme.fg("accent", getSpinnerFrame())
+    : failCount > 0
+      ? theme.fg("warning", "◐")
+      : theme.fg("success", "✓");
+  const parts = [`${topIcon} ${theme.fg("toolTitle", theme.bold(modeLabel))}`];
+  parts.push(theme.fg("accent", `${successCount}/${results.length}`));
+  pushAggregateIoParts(parts, aggregateUsage(results), getTotalElapsedMs(results), theme);
+  return parts;
+}
+
 /** Compact multi-agent rendering for parallel/chain modes.
  *  Renders a top header with aggregate stats, then tree-prefixed child agents. */
 export function renderCompactMultiAgent(container: Container, details: SubagentDetails, theme: ThemeLike): void {
@@ -941,22 +981,7 @@ export function renderCompactMultiAgent(container: Container, details: SubagentD
   const termWidth = getTermWidth();
   const isChain = details.mode === "chain";
 
-  // Aggregate stats
-  const totalElapsedMs = getTotalElapsedMs(results);
-  const agg = aggregateUsage(results);
-  const { successCount, failCount, isRunning } = classifyResults(results);
-
-  // Top header line: icon+mode as one part, then stats
-  const topIcon = isRunning
-    ? theme.fg("accent", getSpinnerFrame())
-    : failCount > 0
-      ? theme.fg("warning", "◐")
-      : theme.fg("success", "✓");
-  const modeLabel = isChain ? "chain" : "parallel";
-  const topParts: string[] = [`${topIcon} ${theme.fg("toolTitle", theme.bold(modeLabel))}`];
-  topParts.push(theme.fg("accent", `${successCount}/${results.length}`));
-  pushAggregateIoParts(topParts, agg, totalElapsedMs, theme);
-  const topHeader = topParts.join(" · ");
+  const topHeader = multiAgentHeaderParts(results, isChain ? "chain" : "parallel", theme).join(" · ");
   container.addChild(new Text(truncateThemedLine(topHeader, termWidth), 0, 0));
 
   // Child agents with tree prefixes
@@ -964,7 +989,7 @@ export function renderCompactMultiAgent(container: Container, details: SubagentD
     const r = results[i];
     const isLast = i === results.length - 1;
     // Pass depth=1 so compact renderer builds ├─/└─ tree prefixes
-    const childContainer = renderCompactAgentProgress(r, theme, CHILD_DEPTH, isLast, DEFAULT_PARENT_PREFIX);
+    const childContainer = renderCompactAgentProgress(r, theme, CHILD_DEPTH, isLast, DEFAULT_PARENT_PREFIX, termWidth);
     container.addChild(childContainer);
   }
 }

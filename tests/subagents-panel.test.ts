@@ -4,7 +4,7 @@
 import type { ChildProcess } from "node:child_process";
 import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { initTheme } from "@earendil-works/pi-coding-agent";
-import type { TUI } from "@earendil-works/pi-tui";
+import { type TUI, type TuiMouseEvent, visibleWidth } from "@earendil-works/pi-tui";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { _resetAllTestHooks } from "../src/extension.js";
 import { getRun } from "../src/run-registry.js";
@@ -60,6 +60,12 @@ describe("subagents panel", () => {
   };
 
   const screen = () => panel.render(WIDTH).join("\n");
+  /** The lines inside the frame (body, then footer), without the borders. */
+  const content = () =>
+    panel
+      .render(WIDTH)
+      .filter((line) => line.startsWith("│"))
+      .map((line) => line.slice(2, -2).trimEnd());
 
   beforeEach(() => {
     _resetAllTestHooks();
@@ -83,13 +89,15 @@ describe("subagents panel", () => {
     finishChild(h.procs[1], "looks good", EXIT_CODE_SUCCESS);
     await settle();
     const lines = panel.render(WIDTH);
-    expect(lines[0]).toBe("Subagents");
+    expect(lines[0]).toMatch(/^╭─ Subagents ─+╮$/);
+    expect(lines[lines.length - 1]).toMatch(/^╰─+╯$/);
+    expect(lines.every((line) => visibleWidth(line) === WIDTH)).toBe(true); // framed, full lines
     const text = lines.join("\n");
     expect(text).toMatch(/parallel · 1\/2 .*· c1 · background/);
     expect(text).toMatch(/› ├ \S worker s1 · build it/); // running: spinner frame
     expect(text).toMatch(/└ ✓ reviewer s2 · review it/);
     expect(text).not.toContain("looks good"); // finished run: header line only
-    expect(lines[lines.length - 1]).toBe("↑↓ select · enter open · x stop · esc close");
+    expect(content().at(-1)).toBe("↑↓ select · enter open · x stop · esc close");
   });
 
   it("enter opens the detail view (expanded render + session line); esc goes back, esc again closes", async () => {
@@ -99,11 +107,11 @@ describe("subagents panel", () => {
       { type: "tool_execution_start", toolCallId: "t1", toolName: "read", args: { path: "a.ts" } },
     ]);
     panel.handleInput(ENTER);
-    const text = screen();
+    const text = content().join("\n");
     const flat = (s: string) => s.replace(/\s+/g, "");
     expect(flat(text)).toContain(flat(`session: ${getRun("s1")?.sessionFile}`)); // wrapped, not cut
     expect(text).toContain("→ read");
-    expect(text).toContain("following · ↑↓ PgUp PgDn scroll · t transcript · x stop · esc back");
+    expect(text).toContain("following · ↑↓ PgUp PgDn Home End scroll · t transcript · x stop · esc back");
     panel.handleInput(ESC);
     expect(screen()).toContain("enter open");
     panel.handleInput(ESC);
@@ -256,6 +264,95 @@ describe("subagents panel", () => {
     expect(text.indexOf("reviewer s2")).toBeLessThan(text.indexOf("worker s1"));
     finishChild(h.procs[0], "a", EXIT_CODE_SUCCESS);
     finishChild(h.procs[1], "b", EXIT_CODE_SUCCESS);
+    await settle();
+  });
+
+  it("a collapsed row fits the panel width instead of wrapping", async () => {
+    await setup({}, NO_STDIN, {
+      agent: "worker",
+      task: "Review the following changed files for all quality aspects ".repeat(4),
+    });
+    await waitForProcs(h.procs, 1);
+    emitChildEvents(h.procs[0], [
+      {
+        type: "message_end",
+        message: {
+          role: "assistant",
+          content: [{ type: "text", text: "working" }],
+          usage: { input: 133_000, output: 30_000, cacheRead: 4_600_000, cacheWrite: 0, cost: { total: 1.5248 } },
+        },
+      },
+    ]);
+    const rows = content();
+    const header = rows.findIndex((line) => line.includes("worker s1"));
+    expect(rows[header]).toContain("$1.5248"); // the stats stay on the row; the task is shortened
+    expect(rows[header]).toContain("…");
+    expect(rows[header + 1]).not.toMatch(/^\s+\S+ · \d\d:\d\d:\d\d$/); // no wrapped tail
+    finishChild(h.procs[0], "done", EXIT_CODE_SUCCESS);
+    await settle();
+  });
+
+  it("the detail view pins the run's usage (incl. cost) above the hints, while it runs", async () => {
+    await setup({}, NO_STDIN, { agent: "worker", task: "build it" });
+    await waitForProcs(h.procs, 1);
+    emitChildEvents(h.procs[0], [
+      {
+        type: "message_end",
+        message: {
+          role: "assistant",
+          content: [{ type: "text", text: "working" }],
+          usage: { input: 12_000, output: 2_000, cacheRead: 96_000, cacheWrite: 0, cost: { total: 0.0123 } },
+        },
+      },
+    ]);
+    panel.handleInput(ENTER);
+    const rows = content();
+    expect(rows.at(-2)).toMatch(/↑12k ↓2\.0k · R96k · \$0\.0123 · .*00:00:0\d$/);
+    finishChild(h.procs[0], "done", EXIT_CODE_SUCCESS);
+    await settle();
+  });
+
+  it("home scrolls the detail view to the top, end follows again; the wheel scrolls too", async () => {
+    await setup({}, NO_STDIN, { agent: "worker", task: "build it" });
+    await waitForProcs(h.procs, 1);
+    emitChildEvents(
+      h.procs[0],
+      Array.from({ length: 80 }, (_, i) => ({
+        type: "tool_execution_start",
+        toolCallId: `t${i}`,
+        toolName: "read",
+        args: { path: `file-${i}.ts` },
+      })),
+    );
+    panel.handleInput(ENTER);
+    expect(screen()).toContain("file-79.ts"); // following: the tail
+    panel.handleInput("\x1b[H"); // home
+    expect(screen()).toContain("paused — end to follow");
+    expect(screen()).toContain("session:");
+    expect(screen()).not.toContain("file-79.ts");
+    const wheel = (wheelDelta: number) =>
+      panel.handleMouse({ type: "wheel", button: "none", wheelDelta } as unknown as TuiMouseEvent);
+    expect(wheel(3)).toEqual({ handled: true });
+    expect(screen()).not.toContain("session:"); // scrolled down three lines
+    panel.handleInput("\x1b[F"); // end
+    expect(screen()).toContain("file-79.ts");
+    expect(screen()).toContain("following ·");
+    finishChild(h.procs[0], "done", EXIT_CODE_SUCCESS);
+    await settle();
+  });
+
+  it("a queued run's row ends with queued", async () => {
+    await setup({ subagentConcurrency: 1 }, NO_STDIN, {
+      tasks: [
+        { agent: "worker", task: "a" },
+        { agent: "reviewer", task: "b" },
+      ],
+    });
+    await waitForProcs(h.procs, 1);
+    expect(screen()).toMatch(/○ reviewer s2 · b · queued/);
+    finishChild(h.procs[0], "done", EXIT_CODE_SUCCESS);
+    await waitForProcs(h.procs, 2);
+    finishChild(h.procs[1], "done", EXIT_CODE_SUCCESS);
     await settle();
   });
 
