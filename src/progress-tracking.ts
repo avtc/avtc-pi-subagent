@@ -107,13 +107,24 @@ export function sanitizeMarkdownPreview(text: string): string {
 
 // ── Tool event management ──────────────────────────────────────────────────
 
-/** Push a ToolEvent onto progress.recentTools with cap enforcement. */
-export function pushToolEvent(progress: AgentProgress, event: ToolEvent): void {
+/** Append to progress.recentTools with cap enforcement. */
+function appendRecentEvent(progress: AgentProgress, event: ToolEvent): void {
   progress.recentTools.push(event);
-  progress.toolCount++;
   if (progress.recentTools.length > MAX_RECENT_TOOLS) {
     progress.recentTools.shift();
   }
+}
+
+/** Push a ToolEvent onto progress.recentTools with cap enforcement. */
+export function pushToolEvent(progress: AgentProgress, event: ToolEvent): void {
+  appendRecentEvent(progress, event);
+  progress.toolCount++;
+}
+
+/** Log a message sent to the running subagent (`steer` / `follow-up`) among its tool calls, so
+ *  the progress views show it in order; it does not count as a tool. */
+export function pushMessageEvent(progress: AgentProgress, label: "steer" | "follow-up", text: string): void {
+  appendRecentEvent(progress, { tool: label, args: text.replace(/\s+/g, " ").trim(), status: "done", kind: "message" });
 }
 
 /** Find a ToolEvent by toolCallId in recentTools. */

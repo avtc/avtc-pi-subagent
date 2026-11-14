@@ -537,6 +537,12 @@ export const DEFAULT_SUPPRESS_HEADER = false;
 export const SUPPRESS_HEADER = true;
 /** Do not suppress header */
 export const HEADER_VISIBLE = false;
+/** Tool-log color: running tools and sent messages stand out, errors in red, the rest dim. */
+function toolEventColor(event: ToolEvent): string {
+  if (event.kind === "message" || event.status === "running") return "accent";
+  return event.status === "error" ? "error" : "dim";
+}
+
 /** Sentinel: no collapsed tool limit (show all tools) */
 export const NO_COLLAPSED_TOOL_LIMIT: number | undefined = undefined;
 
@@ -633,7 +639,7 @@ export function renderCompactAgentProgress(
   if (lastTool) {
     // All tool calls use → prefix; color differentiates status (matching multi-line tool log style)
     const statusPrefix = "→ ";
-    const toolColor = lastTool.status === "running" ? "accent" : lastTool.status === "error" ? "error" : "dim";
+    const toolColor = toolEventColor(lastTool);
     const toolLine = `${toolPrefix}${theme.fg(toolColor, `${statusPrefix}${lastTool.tool}: ${lastTool.args}`)}`;
     container.addChild(new Text(truncateThemedLine(toolLine, termWidth), 0, 0));
   }
@@ -732,7 +738,7 @@ export function renderAgentProgress(
     container.addChild(new Text(`${indent}${theme.fg("muted", `... ${skipped} earlier tools`)}`, 0, 0));
   }
   for (const event of toolsToShow) {
-    const toolColor = event.status === "running" ? "accent" : event.status === "error" ? "error" : "dim";
+    const toolColor = toolEventColor(event);
     const displayText = `${event.tool}: ${event.args}`;
     container.addChild(new Text(`${indent}${theme.fg(toolColor, `→ ${displayText}`)}`, 0, 0));
 

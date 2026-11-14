@@ -43,6 +43,8 @@ export interface ToolEvent {
   status: "running" | "done" | "error";
   /** Live progress of nested subagents spawned by this tool call. */
   children?: AgentProgress[];
+  /** A message sent to the running subagent (steer / follow-up), not a tool call. */
+  kind?: "message";
 }
 
 /** Live progress snapshot for a running subagent. */

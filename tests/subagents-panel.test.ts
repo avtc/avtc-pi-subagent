@@ -157,6 +157,17 @@ describe("subagents panel", () => {
       true,
     );
     expect(screen()).toContain("Sent.");
+    // The sent message is logged among the tool calls (not counted as a tool).
+    expect(screen()).toContain("→ steer: go left");
+    expect(getRun("s1")?.result?.progress.toolCount).toBe(0);
+  });
+
+  it("a multi-line follow-up to a running RPC subagent is logged on one line", async () => {
+    await setup({ spawnMode: "rpc" }, WITH_STDIN, { agent: "worker", task: "a" });
+    await waitForProcs(h.procs, 1);
+    expect(getRun("s1")?.handle?.followUp("also\nadd tests")).toBe(true);
+    panel.handleInput(ENTER);
+    expect(screen()).toContain("→ follow-up: also add tests");
   });
 
   it("JSON runs offer no steering", async () => {

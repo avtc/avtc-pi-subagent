@@ -35,6 +35,7 @@ import {
   getActiveNestedChild,
   isTestCommand,
   mergePlaceholderIntoChildren,
+  pushMessageEvent,
   pushToolEvent,
 } from "./progress-tracking.js";
 import { extractToolArgsPreview, formatTokens, renderConfig, stripControlChars } from "./rendering.js";
@@ -717,6 +718,12 @@ export async function runSingleAgent(
           proc.stdin?.write(`${JSON.stringify({ type: "prompt", message: text, id, streamingBehavior: behavior })}\n`);
           promptInFlight = true;
           resetSettleTimer();
+          pushMessageEvent(
+            currentResult.progress,
+            behavior === "steer" ? "steer" : "follow-up",
+            stripControlChars(text.replace(/\s+/g, " ")), // newlines become spaces before control chars go
+          );
+          emitUpdate();
           return true;
         },
         stop: () => {
