@@ -378,8 +378,14 @@ export function planContinue(
     resolved = fromRequest.ignored ? { model: previous, ignored: fromRequest.ignored } : fromRequest;
   }
   const call = createCall("single", background);
+  const resumeFrom = run.result; // the session so far (moving the run resets its result)
   moveRunToCall(run, call, resolved.model, resolved.ignored);
-  const options = { ...env.runOptions(resolved, NO_FORK_SESSION, run.sessionFile), isFork: run.isFork, message };
+  const options = {
+    ...env.runOptions(resolved, NO_FORK_SESSION, run.sessionFile),
+    isFork: run.isFork,
+    message,
+    resumeFrom,
+  };
   return { call, runs: [{ run, step: NO_STEP, options }] };
 }
 

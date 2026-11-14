@@ -110,10 +110,12 @@ interface ListEntry {
 }
 
 /** The listed rows in display order, without rendering them: active calls (a run still running or
- *  queued) first in start order, then finished calls, the most recent first. */
+ *  queued) first in start order, then finished calls, the most recent first. A run is listed once,
+ *  under the call that drives it now (a continued session's progress carries over), so a call whose
+ *  runs were all continued elsewhere is not listed. */
 function listedRows(): Array<{ call: SubagentCall; runs: SubagentRun[] }> {
   const rows = listCalls()
-    .map((call) => ({ call, runs: runsOf(call) }))
+    .map((call) => ({ call, runs: runsOf(call).filter((run) => !call.snapshots.has(run.id)) }))
     .filter((row) => row.runs.length > 0);
   const active = rows.filter((row) => row.runs.some((run) => !isTerminal(run)));
   const finished = rows.filter((row) => row.runs.every(isTerminal)).reverse();

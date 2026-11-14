@@ -369,6 +369,50 @@ describe("subagents panel", () => {
     expect(screen()).not.toContain("Press x again");
   });
 
+  it("a continued subagent is listed once, and its progress carries over the continuation", async () => {
+    const assistant = (text: string) => ({
+      type: "message_end",
+      message: {
+        role: "assistant",
+        content: [{ type: "text", text }],
+        usage: { input: 1_000, output: 100, cacheRead: 0, cacheWrite: 0, cost: { total: 0.01 } },
+      },
+    });
+    await setup({}, NO_STDIN, { agent: "worker", task: "first task" });
+    await waitForProcs(h.procs, 1);
+    emitChildEvents(h.procs[0], [
+      { type: "tool_execution_start", toolCallId: "t1", toolName: "read", args: { path: "a.ts" } },
+      assistant("first answer"),
+    ]);
+    h.procs[0].emit("close", EXIT_CODE_SUCCESS);
+    await settle();
+    expect(getRun("s1")?.result?.usage.turns).toBe(1);
+
+    panel.handleInput(ENTER);
+    panel.handleInput("c");
+    for (const ch of "also add tests") panel.handleInput(ch);
+    panel.handleInput(ENTER);
+    await waitForProcs(h.procs, 2);
+    panel.handleInput(ESC); // back to the list
+
+    const list = screen();
+    expect(list.match(/worker s1/g)).toHaveLength(1); // once, under the call that continued it
+    expect(list).toContain("c2 · background");
+    expect(list).not.toContain("c1 · background"); // nothing else left in the first call
+
+    emitChildEvents(h.procs[1], [assistant("second answer")]);
+    h.procs[1].emit("close", EXIT_CODE_SUCCESS);
+    await settle();
+    const run = getRun("s1");
+    expect(run?.result?.usage.turns).toBe(2); // the session's totals
+    expect(run?.result?.progress.toolCount).toBe(1);
+    panel.handleInput(ENTER);
+    const detail = screen();
+    expect(detail).toContain("→ read: a.ts"); // the first segment's tools stay
+    expect(detail.indexOf("→ read: a.ts")).toBeLessThan(detail.indexOf("→ follow-up: also add tests"));
+    expect(detail).toContain("second answer");
+  });
+
   it("a running run cannot be continued from the panel", async () => {
     await setup({}, NO_STDIN, { agent: "worker", task: "a" });
     await waitForProcs(h.procs, 1);

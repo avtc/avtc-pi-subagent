@@ -25,6 +25,7 @@ import type { ProcessRegistry } from "./lifecycle.js";
 import { log } from "./log.js";
 import { compileGlob, type IgnoredModelRequest } from "./model-resolution.js";
 import {
+  carryOverProgress,
   createDefaultProgress,
   createPlaceholderResult,
   createThrottle,
@@ -254,6 +255,8 @@ export interface RunSingleAgentOptions {
   isFork?: boolean;
   /** Prompt sent verbatim instead of the task prompt (resuming an existing session). */
   message?: string;
+  /** The last result of the session being continued: its progress carries over. */
+  resumeFrom?: SingleResult;
   /** Receives the run's control handle before the run is admitted. */
   onHandle?: (handle: RunHandle) => void;
   /** Called once the child process has started, with the live result the run keeps updating. */
@@ -372,6 +375,7 @@ export async function runSingleAgent(
     forkSessionFile,
     sessionFile: plannedSessionFile,
     message,
+    resumeFrom,
     onHandle,
     onStart,
     onEvent,
@@ -453,6 +457,10 @@ export async function runSingleAgent(
     step,
   });
   if (modelIgnored) currentResult.modelIgnored = modelIgnored;
+  if (resumeFrom && message !== undefined) {
+    // newlines become spaces before control chars go
+    carryOverProgress(currentResult, resumeFrom, stripControlChars(message.replace(/\s+/g, " ")));
+  }
 
   if (contextWindow) {
     currentResult.progress.contextWindow = contextWindow;

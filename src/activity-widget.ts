@@ -28,21 +28,34 @@ export interface WidgetUi {
   ): void;
 }
 
-/** Running / queued counts across the session's runs. */
-export function activityCounts(): { running: number; queued: number } {
-  let running = 0;
-  let queued = 0;
-  for (const run of listRuns()) {
-    if (run.status === "running") running++;
-    else if (run.status === "queued") queued++;
-  }
-  return { running, queued };
+/** The session's subagents: running, queued, and finished (completed, stopped, or failed; a chain
+ *  step that never ran is not counted) — each subagent once, however often it was continued. */
+export interface ActivityCounts {
+  running: number;
+  queued: number;
+  finished: number;
+  /** Any subagent in the session at all (the widget is shown while there is). */
+  any: boolean;
 }
 
-/** `subagents: ▶ 5 · ○ 1 · alt+a` (the queued part only when something waits). */
-export function activityLine(counts: { running: number; queued: number }, theme: ThemeLike): string {
-  const parts = [theme.fg("accent", `▶ ${counts.running}`)];
+export function activityCounts(): ActivityCounts {
+  const counts: ActivityCounts = { running: 0, queued: 0, finished: 0, any: false };
+  for (const run of listRuns()) {
+    counts.any = true;
+    if (run.status === "running") counts.running++;
+    else if (run.status === "queued") counts.queued++;
+    else if (run.status !== "skipped") counts.finished++;
+  }
+  return counts;
+}
+
+/** `subagents: ▶ 5 · ○ 1 · ✓ 3 · alt+a`, each count only when non-zero. Only the running count is
+ *  highlighted, so an idle line (`subagents: ✓ 3 · alt+a`) is all dim. */
+export function activityLine(counts: ActivityCounts, theme: ThemeLike): string {
+  const parts: string[] = [];
+  if (counts.running > 0) parts.push(theme.fg("accent", `▶ ${counts.running}`));
   if (counts.queued > 0) parts.push(theme.fg("dim", `○ ${counts.queued}`));
+  if (counts.finished > 0) parts.push(theme.fg("dim", `✓ ${counts.finished}`));
   parts.push(theme.fg("dim", PANEL_SHORTCUT));
   return `${theme.fg("dim", "subagents:")} ${parts.join(theme.fg("dim", " · "))}`;
 }
@@ -85,10 +98,10 @@ export class ActivityWidget {
   private refresh(): void {
     if (!this.ui) return;
     const counts = activityCounts();
-    const key = `${counts.running}/${counts.queued}`;
+    const key = `${counts.running}/${counts.queued}/${counts.finished}/${counts.any}`;
     if (key === this.shownKey) return;
     this.shownKey = key;
-    if (counts.running === 0 && counts.queued === 0) {
+    if (!counts.any) {
       this.ui.setWidget(WIDGET_KEY, CLEAR_WIDGET, { placement: "aboveEditor" });
       return;
     }

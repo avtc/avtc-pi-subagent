@@ -121,6 +121,19 @@ export function pushToolEvent(progress: AgentProgress, event: ToolEvent): void {
   progress.toolCount++;
 }
 
+/** Continue `previous`'s progress in `next` (the same session, continued in a new process): the
+ *  tool log, tool count, usage, and active time carry over, and the continuation message is
+ *  logged as a follow-up — so the progress views show the whole session, as the transcript does. */
+export function carryOverProgress(next: SingleResult, previous: SingleResult, message: string): void {
+  next.progress.recentTools = [...previous.progress.recentTools];
+  next.progress.toolCount = previous.progress.toolCount;
+  next.usage = { ...previous.usage };
+  const activeMs =
+    previous.startTime !== undefined && previous.endTime !== undefined ? previous.endTime - previous.startTime : 0;
+  if (next.startTime !== undefined) next.startTime -= activeMs;
+  pushMessageEvent(next.progress, "follow-up", message);
+}
+
 /** Log a message sent to the running subagent (`steer` / `follow-up`) among its tool calls, so
  *  the progress views show it in order; it does not count as a tool. */
 export function pushMessageEvent(progress: AgentProgress, label: "steer" | "follow-up", text: string): void {
