@@ -103,6 +103,34 @@ describe("dispatch records every run in the registry", () => {
     expect(_getCall("c1")).toMatchObject({ mode: "single", runIds: ["s1"], state: "finished", background: false });
   });
 
+  it("the foreground result is the call report: id, actual model + ignored request, session, final answer", async () => {
+    const pending = tool.execute("id", { agent: "worker", task: "t", model: "nope/x" }, NO_SIGNAL, NO_UPDATES, h.ctx);
+    await waitForProcs(h.procs, 1);
+    finishChild(h.procs[0], "the answer", EXIT_CODE_SUCCESS);
+    const result = await pending;
+    const text = (result.content[0] as { text: string }).text;
+    expect(text).toBe(
+      [
+        "Subagent call c1 finished: 1/1 completed.",
+        `=== s1 worker · completed · front/matter (requested nope/x ignored: unknown model) ===\nsession: ${sessionArg(0)}\nthe answer`,
+      ].join("\n\n"),
+    );
+    expect(result.isError).toBeUndefined();
+  });
+
+  it("a failed single call is an error result carrying the failure reason", async () => {
+    const pending = tool.execute("id", { agent: "worker", task: "t" }, NO_SIGNAL, NO_UPDATES, h.ctx);
+    await waitForProcs(h.procs, 1);
+    (h.procs[0].stderr as unknown as { emit: (e: string, d: Buffer) => void }).emit(
+      "data",
+      Buffer.from("Error: crashed"),
+    );
+    h.procs[0].emit("close", 1);
+    const result = await pending;
+    expect(result.isError).toBe(true);
+    expect((result.content[0] as { text: string }).text).toContain("=== s1 worker · failed: Error: crashed ===");
+  });
+
   it("parallel: one run per task, each with its own status", async () => {
     const tasks = [
       { agent: "worker", task: "a" },

@@ -94,6 +94,7 @@ import {
   truncateTask,
   truncateThemedLine,
 } from "./rendering.js";
+import { buildCallReport } from "./report.js";
 import { _resetRunRegistry, sharedGate, sharedProcessRegistry } from "./run-registry.js";
 import { _resetGetSubagentSettings, getSubagentSettings, initSubagentSettings } from "./settings-ui.js";
 import {
@@ -263,79 +264,6 @@ const SubagentParamsNoModel = Type.Object({
  *  optional fields removed), so execute's params type stays the full schema's. */
 function subagentParamsFor(withModel: boolean): typeof SubagentParams {
   return withModel ? SubagentParams : (SubagentParamsNoModel as unknown as typeof SubagentParams);
-}
-
-// ── Internal helpers ───────────────────────────────────────────────────────
-
-/** Best-effort error message from a failed result: errorMessage, then stderr, then output, then a placeholder.
- *  Sanitized at this consumption boundary (the single point where stderr becomes operator-visible): the
- *  raw stderr pipe accumulates unsanitized during the run and is only surfaced here for error results.
- *  Per-line sanitization preserves multi-line log structure (newlines) while stripping control chars
- *  (ANSI/OSC/C0) within each line. Doing it here (vs per-chunk at ingestion) also closes the
- *  ANSI-split-across-chunk gap, since the full stderr is assembled by completion. */
-function resultErrorMessage(result: SingleResult): string {
-  const raw = result.errorMessage || result.stderr || result.output || "(no output)";
-  // Per-line sanitization preserves multi-line log structure (newlines) while stripping control
-  // chars (ANSI/OSC/C0) within each line. For single-line input split/map/join is equivalent to a
-  // plain stripControlChars, so no separate branch is needed.
-  return raw
-    .split("\n")
-    .map((l) => stripControlChars(l))
-    .join("\n");
-}
-
-/** Max characters of a crash reason surfaced in the parallel summary's FAILED annotation.
- *  Keeps a multi-line stderr stack trace (the usual crash payload) from swamping the summary
- *  the first lines carry the actionable signal (the thrown Error + top stack frame). */
-const PARALLEL_FAILED_REASON_MAX = 500;
-
-/** Concise failure reason for the parallel summary's `FAILED: …` annotation.
- *  Unlike {@link resultErrorMessage} (full, multi-line, includes output), this returns a
- *  sanitized, length-capped reason from `errorMessage` falling back to `stderr` ONLY — never
- *  `output`, which is already rendered as the task body. This closes the silent-failure gap where
- *  a crashed subagent (non-zero exit, empty `errorMessage`, stack trace in `stderr`) rendered as
- *  a bare `FAILED` with no explanation in the parallel summary. */
-function parallelFailedReason(result: SingleResult): string {
-  const raw = result.errorMessage || result.stderr || "";
-  if (!raw.trim()) return "";
-  const sanitized = raw
-    .split("\n")
-    .map((l) => stripControlChars(l))
-    .join("\n")
-    .trim();
-  return sanitized.length > PARALLEL_FAILED_REASON_MAX
-    ? `${sanitized.slice(0, PARALLEL_FAILED_REASON_MAX)}…`
-    : sanitized;
-}
-
-/** Build the parallel-mode summary text + details from a results array. Shared by the new+parallel and parallel-only execution paths. */
-function buildParallelSummary(
-  results: SingleResult[],
-  makeDetails: (mode: "single" | "parallel" | "chain") => (results: SingleResult[]) => SubagentDetails,
-): {
-  content: Array<{ type: "text"; text: string }>;
-  details: SubagentDetails;
-} {
-  const successCount = results.filter((r) => r.exitCode === 0).length;
-  const summaries = results.map((r, i) => {
-    const output = r.output || "";
-    const status = r.exitCode === 0 ? "completed" : "failed";
-    const body = output || "(no output)";
-    // Surface the failure reason (errorMessage ‖ stderr) so a crashed subagent — non-zero exit
-    // with an empty errorMessage and its stack trace in stderr — is not rendered as a bare
-    // `FAILED`. Falls back to stderr (sanitized + capped) via parallelFailedReason.
-    const failedReason = status === "failed" ? parallelFailedReason(r) : "";
-    return `=== Task ${i + 1}: ${r.agent} ===\n${failedReason ? `FAILED: ${failedReason}\n` : status === "failed" ? "FAILED\n" : ""}${body}`;
-  });
-  return {
-    content: [
-      {
-        type: "text",
-        text: `Parallel: ${successCount}/${results.length} succeeded\n\n${summaries.join("\n\n")}`,
-      },
-    ],
-    details: makeDetails("parallel")(results),
-  };
 }
 
 // ---------------------------------------------------------------------------
@@ -722,49 +650,25 @@ export default function subagentExtension(pi: ExtensionAPI): void {
       const { plan } = outcome;
       const results = await runCall(plan, env, signal, onUpdate);
 
-      if (plan.call.mode === "chain") {
-        const last = results[results.length - 1];
-        if (isResultError(last)) {
-          return {
-            content: [
-              {
-                type: "text",
-                text: `Chain stopped at step ${results.length} (${last.agent}): ${resultErrorMessage(last)}`,
-              },
-            ],
-            details: makeDetails("chain")(results),
-            isError: true,
-          };
-        }
-        return {
-          content: [{ type: "text", text: last.output || "(no output)" }],
-          details: makeDetails("chain")(results),
-        };
-      }
-
-      if (plan.call.mode === "parallel") return buildParallelSummary(results, makeDetails);
-
-      const result = results[0];
-      const stableDetails = {
-        ...makeDetails("single")([result]),
-        status: isResultError(result) ? ("failed" as const) : ("completed" as const),
-        agent: result.agent,
-        task: result.task,
-        result: result.output || "",
-        filesChanged: result.filesChanged,
-        testsRan: result.testsRan,
-      };
-      if (isResultError(result)) {
-        return {
-          content: [{ type: "text", text: `Agent ${result.stopReason || "failed"}: ${resultErrorMessage(result)}` }],
-          details: stableDetails,
-          isError: true,
-        };
-      }
-      return {
-        content: [{ type: "text", text: result.output || "(no output)" }],
-        details: stableDetails,
-      };
+      const runs = plan.runs.map((p) => p.run);
+      const report = buildCallReport(plan.call, runs);
+      const mode = plan.call.mode;
+      // Single / chain calls that did not fully complete are errors; a parallel call reports its
+      // per-run outcomes and is never an error as a whole.
+      const isError = mode !== "parallel" && runs.some((r) => r.status !== "completed");
+      const details =
+        mode === "single"
+          ? {
+              ...makeDetails("single")(results),
+              status: isError ? ("failed" as const) : ("completed" as const),
+              agent: results[0].agent,
+              task: results[0].task,
+              result: results[0].output || "",
+              filesChanged: results[0].filesChanged,
+              testsRan: results[0].testsRan,
+            }
+          : makeDetails(mode)(results);
+      return { content: [{ type: "text", text: report }], details, ...(isError ? { isError: true } : {}) };
     },
 
     renderCall(args, theme, _context) {
@@ -950,8 +854,6 @@ export const __internal = {
   COLLAPSED_TOOL_COUNT_STEP,
   // Error-result helpers (sanitized at the consumption boundary)
   isResultError,
-  resultErrorMessage,
-  parallelFailedReason,
   // From skill-resolution
   resolveSkillContent,
   readAndStripFrontmatter,

@@ -234,6 +234,7 @@ async function runOne(
     },
     onStart: () => {
       run.status = "running";
+      run.started = true;
     },
     onEvent: (event) => appendTranscriptEvent(run.transcript, event),
   };

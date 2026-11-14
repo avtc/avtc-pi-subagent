@@ -44,6 +44,8 @@ export interface SubagentRun {
   readonly model: string | undefined;
   readonly modelIgnored: IgnoredModelRequest | undefined;
   status: RunStatus;
+  /** Whether the child process was started (a session file exists). */
+  started: boolean;
   readonly background: boolean;
   /** Live result snapshot (progress, usage, output) — set once the run starts. */
   result: SingleResult | undefined;
@@ -157,6 +159,7 @@ export function createRun(call: SubagentCall, init: NewRun): SubagentRun {
     callId: call.id,
     ...init,
     status: "queued",
+    started: false,
     background: call.background,
     result: undefined,
     handle: undefined,
