@@ -118,10 +118,12 @@ import {
 } from "./rendering.js";
 import { buildStartedText, describeModel, type ReportDetails, reportCall } from "./report.js";
 import { renderBackgroundStart, renderReportMessage } from "./report-render.js";
+import { callRecord, readCallRecords, restoreCalls } from "./run-records.js";
 import {
   _resetRunRegistry,
   abandonSession,
   bindReportSink,
+  listCalls,
   sharedGate,
   sharedProcessRegistry,
   unbindReportSink,
@@ -161,6 +163,8 @@ const NO_DISCOVERY_INJECTION: AgentDiscoveryResult | undefined = undefined;
 
 /** Custom message type of a background call's follow-up report. */
 const REPORT_MESSAGE_TYPE = "subagent-report";
+/** Tools whose results carry call records (read back when a session is resumed). */
+const RECORDED_TOOLS = ["subagent", "subagent_control"];
 
 /** Prefix of a background call rejected by pre-validation. */
 const REJECTED_PREFIX = "Call rejected, nothing started: ";
@@ -733,6 +737,7 @@ export default function subagentExtension(pi: ExtensionAPI): void {
               callId: plan.call.id,
               runs: started.map((r) => ({ id: r.id, agent: r.agent, model: describeModel(r.model, r.modelIgnored) })),
             },
+            call: callRecord(plan.call),
           },
         };
       }
@@ -756,7 +761,11 @@ export default function subagentExtension(pi: ExtensionAPI): void {
               testsRan: results[0].testsRan,
             }
           : makeDetails(mode)(results);
-      return { content: [{ type: "text", text: report }], details, ...(isError ? { isError: true } : {}) };
+      return {
+        content: [{ type: "text", text: report }],
+        details: { ...details, call: callRecord(plan.call) },
+        ...(isError ? { isError: true } : {}),
+      };
     },
 
     renderCall(args, theme, _context) {
@@ -928,6 +937,12 @@ export default function subagentExtension(pi: ExtensionAPI): void {
       // the:ready listeners, so _agentsPaths is populated by the time emit
       // returns). Must run AFTER emit.
       refreshTool(discovery, (ctx ?? {}) as ModelContext);
+      // A resumed (or continued, or forked) session lists its subagents again from the records its
+      // results and reports carry; a /reload keeps the live registry.
+      const sessionManager = (ctx as { sessionManager?: { getBranch?: () => unknown[] } } | undefined)?.sessionManager;
+      if (isRootSession() && listCalls().length === 0 && sessionManager?.getBranch) {
+        restoreCalls(readCallRecords(sessionManager.getBranch(), REPORT_MESSAGE_TYPE, RECORDED_TOOLS));
+      }
       // Extension-provided name-collision hard-stop (top-level: not gated on CHILD_AGENT). Detects
       // agent names defined by ≥2 distinct extensions with no user/project override.
       // stderr is required — without it pi would exit during startup with the cause only in the

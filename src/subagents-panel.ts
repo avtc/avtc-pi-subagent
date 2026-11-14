@@ -38,6 +38,7 @@ import {
   runElapsedMs,
 } from "./rendering.js";
 import { wasReported } from "./report.js";
+import { loadRestoredTranscript } from "./run-records.js";
 import {
   getRun,
   listCalls,
@@ -249,7 +250,7 @@ export class SubagentsPanel implements Component {
       NO_COLLAPSED_TOOL_LIMIT,
     ).render(width);
     const session = wrapTextWithAnsi(this.theme.fg("dim", `session: ${run.sessionFile}`), width);
-    const body = this.detailMode === "full" ? this.transcriptView.render(run, width, this.theme) : rendered.slice(1);
+    const body = this.detailMode === "full" ? this.fullBody(run, width) : rendered.slice(1);
     const lines = [rendered[0] ?? "", ...session, ...body];
     if (run.status === "queued")
       lines.push(this.theme.fg("dim", "Queued — waiting for a free slot (concurrency limit)."));
@@ -280,6 +281,13 @@ export class SubagentsPanel implements Component {
     if (result.model) parts.push(this.theme.fg("dim", result.model));
     pushUsageParts(parts, result, runElapsedMs(result), this.theme);
     return [parts.join(" · ")];
+  }
+
+  /** The full view: the run's transcript (a restored run's is read from its session file). */
+  private fullBody(run: SubagentRun, width: number): string[] {
+    const failure = loadRestoredTranscript(run);
+    if (failure) return [this.theme.fg("error", `Transcript unavailable: ${failure}`)];
+    return this.transcriptView.render(run, width, this.theme);
   }
 
   private footer(width: number): string[] {

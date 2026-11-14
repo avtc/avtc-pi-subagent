@@ -31,6 +31,7 @@ import {
 } from "./process-runner.js";
 import { createPlaceholderResult } from "./progress-tracking.js";
 import { buildReportDetails, reportCall } from "./report.js";
+import { callRecord } from "./run-records.js";
 import {
   createCall,
   createRun,
@@ -395,9 +396,10 @@ function deliverCallReport(call: SubagentCall): void {
   if (call.delivered || call.state === "abandoned") return;
   call.delivered = true;
   const runs = runsOf(call);
+  const text = reportCall(call, runs); // first: records which answers reach the agent
   deliverReport({
-    text: reportCall(call, runs),
-    details: buildReportDetails(call, runs),
+    text,
+    details: { ...buildReportDetails(call, runs), call: callRecord(call) },
     triggerTurn: call.triggerTurn,
   });
 }

@@ -58,6 +58,8 @@ export interface SubagentRun {
   readonly transcript: Transcript;
   /** The last message of this run that reached the agent (in a report or a tool result). */
   deliveredAnswer: string | undefined;
+  /** Rebuilt from the session's records after a resume (its transcript is read from its session file). */
+  readonly restored: boolean;
 }
 
 /** One `subagent` tool call (or one `continue`) and the runs it drives. */
@@ -214,6 +216,7 @@ export function createRun(call: SubagentCall, init: NewRun): SubagentRun {
     handle: undefined,
     transcript: createTranscript(),
     deliveredAnswer: undefined,
+    restored: false,
   };
   s.runs.set(run.id, run);
   call.runIds.push(run.id);
@@ -265,6 +268,22 @@ export function listCalls(): SubagentCall[] {
 /** Every run of this session, oldest first. */
 export function listRuns(): SubagentRun[] {
   return [...state().runs.values()];
+}
+
+/** Replace the (empty) record with calls and runs restored from the session; new ids continue after
+ *  the highest restored ones. */
+export function restoreRegistry(calls: readonly SubagentCall[], runs: readonly SubagentRun[]): void {
+  const s = state();
+  const idNumber = (id: string) => Number.parseInt(id.slice(1), 10) || 0;
+  for (const call of calls) {
+    s.calls.set(call.id, call);
+    s.callCounter = Math.max(s.callCounter, idNumber(call.id));
+  }
+  for (const run of runs) {
+    s.runs.set(run.id, run);
+    s.runCounter = Math.max(s.runCounter, idNumber(run.id));
+  }
+  notifyRegistryChange();
 }
 
 /** Move a finished / stopped run into `call` to continue its session: the previous call keeps a

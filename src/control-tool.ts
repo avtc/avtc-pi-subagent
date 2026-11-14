@@ -15,6 +15,7 @@ import { type DispatchEnv, isTerminal, planContinue, runCall, startBackgroundCal
 import { formatDuration } from "./rendering.js";
 import { buildStartedText, describeModel, reportCall } from "./report.js";
 import { renderBackgroundStart } from "./report-render.js";
+import { type CallRecord, callRecord } from "./run-records.js";
 import { getCall, getRun, listRuns, runsOf, type SubagentCall, type SubagentRun } from "./run-registry.js";
 import type { BackgroundStartDetails, SubagentDetails, ThemeLike } from "./types.js";
 
@@ -59,6 +60,8 @@ export interface ControlToolDeps {
 interface ControlDetails {
   background?: BackgroundStartDetails;
   results?: SubagentDetails["results"];
+  /** The record of the call this action started or finished (lists it again after a resume). */
+  call?: CallRecord;
 }
 
 type ControlResult = { content: Array<{ type: "text"; text: string }>; details: ControlDetails; isError?: boolean };
@@ -140,14 +143,14 @@ async function stop(id: string): Promise<ControlResult> {
     if (active.length === 0) return fail(`Call ${id} has no running subagents.`);
     const report = await stopRuns(call, active);
     const head = `Stopped call ${id} (${plural(active.length)}).`;
-    return ok(report ? `${head}\n\n${report}` : head, NO_DETAILS);
+    return ok(report ? `${head}\n\n${report}` : head, report ? { call: callRecord(call) } : NO_DETAILS);
   }
   const run = getRun(id);
   if (!run) return fail(`Unknown id: ${id}. Use action list to see subagent and call ids.`);
   const owner = getCall(run.callId);
   if (isTerminal(run) || !owner) return notRunning(run);
   const report = await stopRuns(owner, [run]);
-  if (report) return ok(`Stopped ${run.id}.\n\n${report}`, NO_DETAILS);
+  if (report) return ok(`Stopped ${run.id}.\n\n${report}`, { call: callRecord(owner) });
   return ok(
     owner.background
       ? `Stopped ${run.id}. The report for call ${owner.id} arrives when its other subagents finish.`
@@ -186,11 +189,15 @@ async function continueRun(
         callId: plan.call.id,
         runs: [{ id: run.id, agent: run.agent, model: describeModel(run.model, run.modelIgnored) }],
       },
+      call: callRecord(plan.call),
     });
   }
   const results = await runCall(plan, env, signal, NO_UPDATES);
   const report = reportCall(plan.call, runsOf(plan.call));
-  return { ...ok(report, { results }), ...(run.status === "completed" ? {} : { isError: true }) };
+  return {
+    ...ok(report, { results, call: callRecord(plan.call) }),
+    ...(run.status === "completed" ? {} : { isError: true }),
+  };
 }
 
 /** Build the `subagent_control` tool. */

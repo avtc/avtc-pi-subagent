@@ -11,7 +11,8 @@
 
 import { type DispatchEnv, isTerminal, planContinue, startBackgroundCall } from "./dispatch.js";
 import { buildForwardedDetails, buildForwardedReport, lastMessage } from "./report.js";
-import { deliverReport, getRun, type SubagentRun } from "./run-registry.js";
+import { callRecord } from "./run-records.js";
+import { deliverReport, getCall, getRun, type SubagentRun } from "./run-registry.js";
 
 /** Keep the model the run last used (the user does not pick one in the panel). */
 const NO_MODEL_REQUEST: string | undefined = undefined;
@@ -45,8 +46,11 @@ export function createPanelActions(dispatchEnv: () => DispatchEnv): PanelActions
       const run = getRun(runId);
       if (!run) return { error: "unknown id" };
       if (!canContinue(run)) return { error: run.status };
-      deliverReport({ text: buildForwardedReport(run), details: buildForwardedDetails(run), triggerTurn: true });
+      const text = buildForwardedReport(run);
       run.deliveredAnswer = lastMessage(run);
+      const call = getCall(run.callId);
+      const details = { ...buildForwardedDetails(run), ...(call ? { call: callRecord(call) } : {}) };
+      deliverReport({ text, details, triggerTurn: true });
       return undefined;
     },
   };

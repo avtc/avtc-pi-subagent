@@ -2,12 +2,15 @@
 // SPDX-FileCopyrightText: 2026 avtc <tarasenkov@gmail.com>
 
 import type { ChildProcess } from "node:child_process";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { initTheme } from "@earendil-works/pi-coding-agent";
 import { type TUI, type TuiMouseEvent, visibleWidth } from "@earendil-works/pi-tui";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { _resetAllTestHooks } from "../src/extension.js";
 import { renderReportMessage } from "../src/report-render.js";
+import { restoreCalls } from "../src/run-records.js";
 import { getRun } from "../src/run-registry.js";
 import type { SubagentSettings } from "../src/schema.js";
 import type { SubagentsPanel } from "../src/subagents-panel.js";
@@ -282,6 +285,42 @@ describe("subagents panel", () => {
     const text = container.render(WIDTH).join("\n");
     expect(text).toContain("The user forwarded the report of subagent s1 from the subagents panel.");
     expect(text).toContain("worker s1 · stopped");
+  });
+
+  it("the full view of a restored run whose session file cannot be read says why", async () => {
+    setTestSettings(null);
+    h = createDispatchHarness([{ name: "worker" }], NO_STDIN);
+    restoreCalls([
+      {
+        id: "c1",
+        mode: "single",
+        background: true,
+        runs: [
+          {
+            id: "s1",
+            agent: "worker",
+            task: "t",
+            cwd: undefined,
+            sessionFile: join(tmpdir(), "pi-subagent-missing-session.jsonl"),
+            isFork: false,
+            status: "completed",
+            started: true,
+            model: undefined,
+            usage: undefined,
+            startTime: 1,
+            endTime: 2,
+            lastMessage: "done",
+            deliveredAnswer: "done",
+          },
+        ],
+      },
+    ]);
+    panel = await openPanel(tui);
+    expect(screen()).toMatch(/✓ worker s1 · t/);
+    panel.handleInput(ENTER);
+    expect(screen()).toContain("c continue · r report");
+    panel.handleInput("t");
+    expect(screen()).toContain("Transcript unavailable: ");
   });
 
   it("a running run cannot be continued from the panel", async () => {

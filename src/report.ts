@@ -12,6 +12,7 @@
 
 import type { IgnoredModelRequest, ModelIgnoredReason } from "./model-resolution.js";
 import { stripControlChars } from "./rendering.js";
+import type { CallRecord } from "./run-records.js";
 import type { RunStatus, SubagentCall, SubagentRun } from "./run-registry.js";
 import type { ExecutionMode, SingleResult, UsageStats } from "./types.js";
 
@@ -152,6 +153,8 @@ export interface ReportDetails {
   runs: ReportRunSummary[];
   /** A single run's report the user forwarded from the subagents panel. */
   forwarded?: boolean;
+  /** The call's record (lists it again after a resume). */
+  call?: CallRecord;
 }
 
 /** Details for the report message renderer. */

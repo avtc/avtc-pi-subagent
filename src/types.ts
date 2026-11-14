@@ -6,6 +6,7 @@
  */
 
 import type { IgnoredModelRequest } from "./model-resolution.js";
+import type { CallRecord } from "./run-records.js";
 
 /** Options for the subagent extension factory. */
 /** Transform agent system prompt before execution (template substitution, fork context injection). */
@@ -105,6 +106,8 @@ export interface SubagentDetails {
   results: SingleResult[];
   /** Set when the call was started in the background (results arrive in a follow-up report). */
   background?: BackgroundStartDetails;
+  /** The call's record (lists it again after a resume). */
+  call?: CallRecord;
 }
 
 /** Progress overrides for createDefaultProgress. */

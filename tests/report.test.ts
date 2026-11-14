@@ -51,6 +51,7 @@ function run(
     handle: undefined,
     transcript: createTranscript(),
     deliveredAnswer: undefined,
+    restored: false,
   };
 }
 
