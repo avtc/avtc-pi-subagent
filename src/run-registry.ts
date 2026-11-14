@@ -271,6 +271,30 @@ export function unbindReportSink(): void {
   state().sink = null;
 }
 
+/**
+ * End the session's subagent work (the session is replaced or pi quits): stop every run that is
+ * still queued or running, mark active calls abandoned so their reports are never delivered (they
+ * would land in another session), and start a fresh, empty record for the next session. The
+ * process registry, the concurrency gate, and the exit hook stay.
+ */
+export function abandonSession(): void {
+  const s = state();
+  for (const call of s.calls.values()) {
+    if (call.state === "active") call.state = "abandoned";
+  }
+  for (const run of s.runs.values()) {
+    if (run.status === "queued" || run.status === "running") {
+      run.stopRequested = true;
+      run.handle?.stop();
+    }
+  }
+  s.runs = new Map();
+  s.calls = new Map();
+  s.runCounter = 0;
+  s.callCounter = 0;
+  s.pendingReports = [];
+}
+
 /** @internal Test-only: drop all calls/runs, reset the id counters, and start a fresh gate and
  *  process registry (the exit hook installed by a previous state stays harmless). */
 export function _resetRunRegistry(): void {

@@ -106,6 +106,7 @@ import { buildCallReport, buildStartedText, describeModel, type ReportDetails } 
 import { renderBackgroundStart, renderReportMessage } from "./report-render.js";
 import {
   _resetRunRegistry,
+  abandonSession,
   bindReportSink,
   sharedGate,
   sharedProcessRegistry,
@@ -893,7 +894,11 @@ export default function subagentExtension(pi: ExtensionAPI): void {
 
   // Clean up on session shutdown
   _state.unsubs.push(
-    safeOn(pi, "session_shutdown", () => {
+    safeOn(pi, "session_shutdown", (event) => {
+      // A /reload keeps background runs going: the next activation rebinds the report sink and
+      // receives what finished in between. Any other shutdown (new / resume / fork / quit) ends
+      // the session's subagent work — a later report would land in another session.
+      if ((event as { reason?: string } | undefined)?.reason !== "reload") abandonSession();
       unbindReportSink();
       watchdog?.stop();
       _state.cachedApi = null;

@@ -337,7 +337,8 @@ export async function runCall(
     }
     return await runParallel(plan, env, signal, onUpdate, makeDetails);
   } finally {
-    plan.call.state = "finished";
+    // An abandoned call (its session went away) stays abandoned: its report is never delivered.
+    if (plan.call.state === "active") plan.call.state = "finished";
   }
 }
 
