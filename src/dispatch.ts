@@ -27,6 +27,7 @@ import {
 } from "./process-runner.js";
 import { createPlaceholderResult } from "./progress-tracking.js";
 import { createCall, createRun, type SubagentCall, type SubagentRun } from "./run-registry.js";
+import { appendTranscriptEvent } from "./transcript.js";
 import type { ExecutionMode, SingleResult, SubagentDetails } from "./types.js";
 import { isResultError } from "./types.js";
 
@@ -226,6 +227,16 @@ async function runOne(
 ): Promise<SingleResult> {
   const { run } = planned;
   run.task = task;
+  const options: RunSingleAgentOptions = {
+    ...planned.options,
+    onHandle: (handle) => {
+      run.handle = handle;
+    },
+    onStart: () => {
+      run.status = "running";
+    },
+    onEvent: (event) => appendTranscriptEvent(run.transcript, event),
+  };
   try {
     const result = await runSingleAgent(
       env.cwd,
@@ -237,24 +248,23 @@ async function runOne(
       signal,
       (partial) => {
         const current = partial.details?.results[0];
-        if (current) {
-          run.result = current;
-          if (run.status === "queued") run.status = "running";
-        }
+        if (current) run.result = current;
         onPartial?.(partial);
       },
       makeDetails,
       env.processes,
       env.gate,
       env.runId,
-      planned.options,
+      options,
     );
     run.result = result;
-    run.status = isResultError(result) ? "failed" : "completed";
+    run.status = result.progress.status === "stopped" ? "stopped" : isResultError(result) ? "failed" : "completed";
     return result;
   } catch (err) {
     run.status = "stopped";
     throw err;
+  } finally {
+    run.handle = undefined;
   }
 }
 

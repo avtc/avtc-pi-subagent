@@ -185,7 +185,7 @@ interface ThinkingContentPart {
 type MessageContentPart = TextContentPart | ThinkingContentPart;
 
 /** Parsed event from the subagent stdout stream (untrusted JSON, validated by usage). */
-interface SubagentStreamEvent {
+export interface SubagentStreamEvent {
   type?: string;
   message?: {
     role?: string;
@@ -222,6 +222,19 @@ interface SubagentStreamEvent {
   extensionPath?: string; // extension_error
   id?: string; // response | extension_ui_request
   method?: string; // extension_ui_request (select/confirm/input/notify)
+  data?: { disposition?: string }; // response to a prompt: "started" | "queued" | "handled"
+}
+
+/** Live control of one run, handed to the dispatcher before the run is admitted. */
+export interface RunHandle {
+  readonly spawnMode: "json" | "rpc";
+  /** Inject a message the running child applies at its next turn boundary (RPC only). Returns
+   *  `false` when it could not be delivered (JSON mode, not started, or already finishing). */
+  steer(message: string): boolean;
+  /** Queue a message the running child handles after its current turn (RPC only). */
+  followUp(message: string): boolean;
+  /** Stop the run: cancel it while queued; RPC — abort the turn and close; JSON — terminate. */
+  stop(): void;
 }
 
 // ── runSingleAgent ─────────────────────────────────────────────────────────
@@ -235,6 +248,17 @@ export interface RunSingleAgentOptions {
   forkSessionFile?: string;
   /** Session file for a fresh run, prepared by the dispatcher (computed here when absent). */
   sessionFile?: string;
+  /** Whether the session is a fork of the parent's (defaults to "a fork session file was given").
+   *  Set explicitly when resuming a fork session through `sessionFile`. */
+  isFork?: boolean;
+  /** Prompt sent verbatim instead of the task prompt (resuming an existing session). */
+  message?: string;
+  /** Receives the run's control handle before the run is admitted. */
+  onHandle?: (handle: RunHandle) => void;
+  /** Called once the child process has started. */
+  onStart?: () => void;
+  /** Receives every parsed child stream event (activity events, not RPC acks). */
+  onEvent?: (event: SubagentStreamEvent) => void;
   /** Parent session model (for fork fallback). */
   parentModel?: string;
   /** Context window resolved from model registry. */
@@ -264,6 +288,9 @@ export function findAgentByName(
   const base = agents.find((a) => a.name === baseName);
   return base ? { agent: base, baseName } : undefined;
 }
+
+/** How long a stopped RPC child gets to abort its turn and exit before it is terminated. */
+const STOP_GRACE_MS = 10_000;
 
 /** No step number — used for parallel/single dispatch where steps aren't tracked. */
 export const NO_STEP: number | undefined = undefined;
@@ -307,6 +334,10 @@ export async function runSingleAgent(
     modelIgnored,
     forkSessionFile,
     sessionFile: plannedSessionFile,
+    message,
+    onHandle,
+    onStart,
+    onEvent,
     parentModel,
     contextWindow,
     transformPrompt,
@@ -356,7 +387,7 @@ export async function runSingleAgent(
   // preventing mutation of the shared discovery cache.
   const agent = injectSkills(found.agent, cwd || defaultCwd);
   // Compute isFork once — used for template substitution and flag gating.
-  const isFork = !!forkSessionFile;
+  const isFork = options.isFork ?? !!forkSessionFile;
 
   // Apply transformPrompt hook (replaces substituteAgentTemplates)
   let agentWithTemplates = agent;
@@ -433,10 +464,37 @@ export async function runSingleAgent(
     }
   }, 150);
 
+  // Run control. The handle is handed out before admission so a queued run can be cancelled; the
+  // live process hooks attach once the child spawns.
+  const stopController = new AbortController();
+  let stopRequested = false;
+  let liveControl: { send(text: string, behavior: "steer" | "followUp"): boolean; stop(): void } | null = null;
+  onHandle?.({
+    spawnMode,
+    steer: (text) => liveControl?.send(text, "steer") ?? false,
+    followUp: (text) => liveControl?.send(text, "followUp") ?? false,
+    stop: () => {
+      if (stopRequested) return;
+      stopRequested = true;
+      stopController.abort();
+      liveControl?.stop();
+    },
+  });
+
   if (gate.active >= gate.limit) {
     moduleLog.debug(`Subagent queued — ${gate.active}/${gate.limit} slots in use`);
   }
-  const admission = await gate.acquire();
+  const admission = await gate.acquireUnlessCancelled(stopController.signal);
+  if (!admission || stopRequested) {
+    // Stopped while queued: the child never starts.
+    admission?.release();
+    clearInterval(spinnerInterval);
+    currentResult.exitCode = 1;
+    currentResult.endTime = Date.now();
+    currentResult.progress.status = "stopped";
+    currentResult.progress.endTime = currentResult.endTime;
+    return currentResult;
+  }
   try {
     tmpDir = _fsProxy.mkdtempSync(path.join(os.tmpdir(), "pi-subagent-"));
     // rpcMessage: the stdin `prompt` command's message for RPC. Declared at this outer
@@ -445,7 +503,7 @@ export async function runSingleAgent(
     let rpcMessage: string | undefined;
     if (isFork) {
       // FORK MODE: Cache-optimized path
-      const forkInstruction = buildForkInstruction(agentWithTemplates, task);
+      const forkInstruction = message ?? buildForkInstruction(agentWithTemplates, task);
       rpcMessage = forkInstruction;
       // Pass fork instruction as positional arg (pi core collects into messages[]).
       // NOT using @file syntax — file-processor wraps @file content in <file> tags.
@@ -458,8 +516,8 @@ export async function runSingleAgent(
         tmpPromptPath = tmp.filePath;
         args.push("--append-system-prompt", tmpPromptPath); // BOTH modes — an arg, not the payload
       }
-      rpcMessage = `Task: ${task}`;
-      if (spawnMode !== "rpc") args.push(`Task: ${task}`); // RPC delivers the payload via stdin, not a positional arg
+      rpcMessage = message ?? `Task: ${task}`;
+      if (spawnMode !== "rpc") args.push(rpcMessage); // RPC delivers the payload via stdin, not a positional arg
     }
 
     const resolvedCwd = path.resolve(cwd ?? defaultCwd);
@@ -633,6 +691,42 @@ export async function runSingleAgent(
         resetSettleTimer();
       }
 
+      // Messages injected while the child runs (steer / follow-up). Sent as `prompt` commands
+      // with a streamingBehavior: a streaming child queues them (no new agent_start follows, so
+      // the `queued`/`handled` response clears promptInFlight), an idle child — e.g. between
+      // agent_end and the settle close — starts a new turn instead of dropping the message.
+      const injectedPrompts = new Set<string>();
+      let injectedSeq = 0;
+      liveControl = {
+        send: (text, behavior) => {
+          if (spawnMode !== "rpc" || !isStdinOpen || exitResolved) return false;
+          injectedSeq += 1;
+          const id = `${behavior}-${injectedSeq}`;
+          injectedPrompts.add(id);
+          proc.stdin?.write(`${JSON.stringify({ type: "prompt", message: text, id, streamingBehavior: behavior })}\n`);
+          promptInFlight = true;
+          resetSettleTimer();
+          return true;
+        },
+        stop: () => {
+          if (exitResolved) return;
+          if (spawnMode === "rpc" && isStdinOpen) {
+            // Graceful: abort the current turn (recorded in the child's session), then close.
+            proc.stdin?.write(`${JSON.stringify({ type: "abort", id: "stop" })}\n`);
+            isStdinOpen = false;
+            proc.stdin?.end();
+            const killTimer = setTimeout(() => {
+              if (!exitResolved) escalateKill(proc);
+            }, STOP_GRACE_MS);
+            killTimer.unref?.();
+          } else {
+            escalateKill(proc);
+          }
+        },
+      };
+      onStart?.();
+      if (stopRequested) liveControl.stop(); // a stop raced the spawn
+
       const resolveOnce = (code: number) => {
         if (exitResolved) return;
         exitResolved = true;
@@ -660,6 +754,18 @@ export async function runSingleAgent(
         // failed (e.g. model/session load error) — fail-fast instead of hanging for the
         // full inactivity timeout.
         if (event.type === "response") {
+          if (event.command === "prompt" && event.id && injectedPrompts.has(event.id)) {
+            injectedPrompts.delete(event.id);
+            if (event.success === false) {
+              const rawErr = typeof event.error === "string" ? stripControlChars(event.error) : "";
+              currentResult.stderr += `[rpc] Injected message rejected${rawErr ? `: ${rawErr}` : ""}\n`;
+            }
+            if (event.success === false || event.data?.disposition !== "started") {
+              promptInFlight = false;
+              resetSettleTimer();
+            }
+            return;
+          }
           if (spawnMode === "rpc" && event.command === "prompt" && event.success === false) {
             // event.error is child-controlled — strip ANSI/control sequences before surfacing.
             const rawErr = typeof event.error === "string" ? event.error : "";
@@ -721,6 +827,7 @@ export async function runSingleAgent(
         // Track last event for inactivity-kill diagnostics
         lastEventType = event.type ?? "unknown";
         lastEventTime = Date.now();
+        onEvent?.(event);
 
         // RPC done-detection: track active turns so the settle timer only concludes when idle.
         // agent_start clears the startup/resume promptInFlight guard; agent_end re-arms settle.
@@ -793,6 +900,9 @@ export async function runSingleAgent(
                 if (part.type === "text" && "text" in part && part.text?.trim()) {
                   currentResult.output = part.text;
                   currentResult.progress.output = part.text;
+                  // Only complete messages count as the answer (output also accumulates the
+                  // streaming deltas of the next message).
+                  currentResult.finalAnswer = part.text;
                   break;
                 }
               }
@@ -1185,7 +1295,9 @@ export async function runSingleAgent(
 
     // Finalize progress status
     if (currentResult.progress) {
-      if (finalExitCode === 0 && !isErrorStopReason(currentResult.stopReason)) {
+      if (stopRequested) {
+        currentResult.progress.status = "stopped";
+      } else if (finalExitCode === 0 && !isErrorStopReason(currentResult.stopReason)) {
         currentResult.progress.status = "completed";
       } else if (finalExitCode > 0 || isErrorStopReason(currentResult.stopReason)) {
         currentResult.progress.status = "failed";

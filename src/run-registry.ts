@@ -18,6 +18,8 @@
 import { ConcurrencyGate } from "./concurrency.js";
 import { ProcessRegistry } from "./lifecycle.js";
 import type { IgnoredModelRequest } from "./model-resolution.js";
+import type { RunHandle } from "./process-runner.js";
+import { createTranscript, type Transcript } from "./transcript.js";
 import type { ExecutionMode, SingleResult } from "./types.js";
 
 /** Lifecycle of one subagent run. `queued` = not started yet (waiting for a concurrency slot or
@@ -45,6 +47,10 @@ export interface SubagentRun {
   readonly background: boolean;
   /** Live result snapshot (progress, usage, output) — set once the run starts. */
   result: SingleResult | undefined;
+  /** Control handle while the run is queued or running. */
+  handle: RunHandle | undefined;
+  /** The conversation as it streams (panel full view). */
+  readonly transcript: Transcript;
 }
 
 /** One `subagent` tool call (or one `continue`) and the runs it drives. */
@@ -153,6 +159,8 @@ export function createRun(call: SubagentCall, init: NewRun): SubagentRun {
     status: "queued",
     background: call.background,
     result: undefined,
+    handle: undefined,
+    transcript: createTranscript(),
   };
   s.runs.set(run.id, run);
   call.runIds.push(run.id);

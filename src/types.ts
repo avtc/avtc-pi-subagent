@@ -48,7 +48,7 @@ export interface ToolEvent {
 /** Live progress snapshot for a running subagent. */
 export interface AgentProgress {
   agent: string;
-  status: "pending" | "running" | "completed" | "failed";
+  status: "pending" | "running" | "completed" | "failed" | "stopped" | "skipped";
   task: string;
   recentTools: ToolEvent[]; // capped at MAX_RECENT_TOOLS, oldest evicted
   toolCount: number; // total count (may exceed recentTools.length)
@@ -82,6 +82,8 @@ export interface SingleResult {
   /** Live progress snapshot for rendering. */
   progress: AgentProgress;
   output: string;
+  /** Text of the last complete assistant message (never partial streamed output). */
+  finalAnswer?: string;
   filesChanged: string[];
   testsRan: boolean;
 }

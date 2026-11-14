@@ -62,6 +62,33 @@ export class ConcurrencyGate {
     return this.createAdmission();
   }
 
+  /**
+   * Like {@link acquire}, but gives up when `cancel` aborts before a slot is granted: the caller
+   * leaves the queue and receives `null`. A slot granted before the abort is returned normally.
+   */
+  async acquireUnlessCancelled(cancel: AbortSignal): Promise<Admission | null> {
+    if (cancel.aborted) return null;
+    if (this.inside < this.getLimit()) {
+      this.inside++;
+      return this.createAdmission();
+    }
+    // Same hand-off as acquire: the releaser increments `inside` before calling the waiter.
+    const admitted = await new Promise<boolean>((resolve) => {
+      const onAbort = () => {
+        const index = this.waiters.indexOf(waiter);
+        if (index >= 0) this.waiters.splice(index, 1);
+        resolve(false);
+      };
+      const waiter = () => {
+        cancel.removeEventListener("abort", onAbort);
+        resolve(true);
+      };
+      this.waiters.push(waiter);
+      cancel.addEventListener("abort", onAbort, { once: true });
+    });
+    return admitted ? this.createAdmission() : null;
+  }
+
   /** Operations currently holding a slot. */
   get active(): number {
     return this.inside;

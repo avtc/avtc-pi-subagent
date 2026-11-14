@@ -155,6 +155,8 @@ export function getStatusIcon(status: string, runningIcon: string): string {
     running: runningIcon,
     completed: "✓",
     failed: "✗",
+    stopped: "■",
+    skipped: "–",
   };
   return icons[status] || "○";
 }
@@ -164,6 +166,7 @@ export function getStatusColor(status: string): string {
   if (status === "completed") return "success";
   if (status === "failed") return "error";
   if (status === "running") return "accent";
+  if (status === "stopped") return "warning";
   return "dim";
 }
 
@@ -782,7 +785,7 @@ export function classifyResults(results: SingleResult[]) {
   let failCount = 0;
   for (const r of results) {
     const s = r.progress.status;
-    if (s === "failed" || r.exitCode > 0) {
+    if (s === "failed" || s === "stopped" || s === "skipped" || r.exitCode > 0) {
       failCount++;
     } else if (s === "completed") {
       successCount++;

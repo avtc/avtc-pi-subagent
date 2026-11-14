@@ -117,6 +117,46 @@ describe("ConcurrencyGate", () => {
   });
 });
 
+describe("ConcurrencyGate.acquireUnlessCancelled", () => {
+  test("grants a free slot immediately", async () => {
+    const gate = new ConcurrencyGate(() => 1);
+    const admission = await gate.acquireUnlessCancelled(new AbortController().signal);
+    expect(admission).not.toBeNull();
+    expect(gate.active).toBe(1);
+  });
+
+  test("a cancelled waiter leaves the queue without taking a slot", async () => {
+    const gate = new ConcurrencyGate(() => 1);
+    const first = await gate.acquire();
+    const cancel = new AbortController();
+    const waiting = gate.acquireUnlessCancelled(cancel.signal);
+    expect(gate.waiting).toBe(1);
+    cancel.abort();
+    expect(await waiting).toBeNull();
+    expect(gate.waiting).toBe(0);
+    first.release();
+    expect(gate.active).toBe(0);
+  });
+
+  test("a waiter admitted by a release keeps its slot", async () => {
+    const gate = new ConcurrencyGate(() => 1);
+    const first = await gate.acquire();
+    const waiting = gate.acquireUnlessCancelled(new AbortController().signal);
+    first.release();
+    const admission = await waiting;
+    expect(admission).not.toBeNull();
+    expect(gate.active).toBe(1);
+  });
+
+  test("an already-aborted signal returns null without queueing", async () => {
+    const gate = new ConcurrencyGate(() => 1);
+    const cancel = new AbortController();
+    cancel.abort();
+    expect(await gate.acquireUnlessCancelled(cancel.signal)).toBeNull();
+    expect(gate.active).toBe(0);
+  });
+});
+
 describe("formatConcurrencyLimit", () => {
   test("returns string representation of number", () => {
     expect(formatConcurrencyLimit(6)).toBe("6");

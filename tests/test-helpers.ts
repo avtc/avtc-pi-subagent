@@ -6,7 +6,8 @@ import type { ChildProcess } from "node:child_process";
 import { EventEmitter } from "node:events";
 import type { ExtensionAPI, ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { vi } from "vitest";
-import subagentExtension, { _setLoadSubagentModelConfig } from "../src/extension.js";
+import type { AgentDiscoveryResult } from "../src/agents.js";
+import subagentExtension, { _setDiscoverAgents, _setLoadSubagentModelConfig, _setSpawn } from "../src/extension.js";
 import { SUBAGENT_SCHEMA, type SubagentSettings } from "../src/schema.js";
 import { _setGetSubagentSettings } from "../src/settings-ui.js";
 import type { ModelOverride, SubagentConfig, SubagentModelConfig } from "../src/subagent-config.js";
@@ -219,4 +220,88 @@ export class MockSessionManager {
   getLeafId(): string {
     return "leaf-123";
   }
+}
+
+/** Context passed to a tool's execute (the shape tests hand-build). */
+export type ToolExecuteContext = Parameters<ToolDefinition["execute"]>[4];
+
+/** An agent definition for dispatch harnesses (frontmatter fields tests care about). */
+export interface HarnessAgent {
+  name: string;
+  model?: string;
+  tools?: string[];
+}
+
+/** A registered extension with spawn mocked: every spawn returns a fresh fake child (with a mock
+ *  stdin when `withStdin`), recorded in `procs`. */
+export interface DispatchHarness {
+  /** Tools by name, as last registered. */
+  tools: Map<string, ToolDefinition>;
+  procs: ChildProcess[];
+  spawnMock: ReturnType<typeof vi.fn>;
+  ctx: ToolExecuteContext;
+  emitter: EventEmitter;
+  /** The mocked `pi` (sendMessage / registerShortcut / … are vi.fn()). */
+  pi: Record<string, ReturnType<typeof vi.fn>>;
+}
+
+/** Register the extension against a mock pi with spawn + agent discovery mocked. Call
+ *  setTestSettings / injectEmptyModelConfig first (the harness does not touch settings). */
+export function createDispatchHarness(agents: HarnessAgent[], withStdin: boolean): DispatchHarness {
+  const procs: ChildProcess[] = [];
+  const spawnMock = vi.fn(() => {
+    const proc = withStdin ? createFakeProcessWithStdin() : createFakeProcess();
+    procs.push(proc);
+    return proc;
+  });
+  _setSpawn(spawnMock as unknown as Parameters<typeof _setSpawn>[0]);
+  _setDiscoverAgents(
+    () =>
+      ({
+        agents: agents.map((a) => ({ description: a.name, filePath: `/tmp/${a.name}.md`, systemPrompt: "p", ...a })),
+        bundledAgents: [],
+        projectAgentsDir: null,
+        extensionAgentDirs: [],
+        overrideNames: new Set(),
+      }) as unknown as AgentDiscoveryResult,
+  );
+  const tools = new Map<string, ToolDefinition>();
+  const pi = {
+    sendMessage: vi.fn(),
+    registerShortcut: vi.fn(),
+    registerMessageRenderer: vi.fn(),
+  };
+  const { emitter } = registerSubagentExtension({
+    registrations: {
+      push: (tool: ToolDefinition) => tools.set(tool.name, tool),
+    } as unknown as ToolDefinition[],
+    extra: pi,
+  });
+  const ctx = { cwd: process.cwd(), hasUI: false } as unknown as ToolExecuteContext;
+  return { tools, procs, spawnMock, ctx, emitter, pi };
+}
+
+/** Wait until at least `n` children were spawned. */
+export async function waitForProcs(procs: ChildProcess[], n: number): Promise<void> {
+  const start = Date.now();
+  while (procs.length < n) {
+    if (Date.now() - start > 2000) throw new Error(`expected ${n} spawns, got ${procs.length}`);
+    await new Promise((r) => setTimeout(r, 1));
+  }
+}
+
+/** Feed JSON events to a fake child's stdout. */
+export function emitChildEvents(proc: ChildProcess, events: unknown[]): void {
+  for (const event of events) (proc.stdout as EventEmitter).emit("data", Buffer.from(`${JSON.stringify(event)}\n`));
+}
+
+/** An assistant message_end event carrying `text`. */
+export function assistantEnd(text: string): unknown {
+  return { type: "message_end", message: { role: "assistant", content: [{ type: "text", text }] } };
+}
+
+/** Finish a fake child: one assistant message with `text`, then close with `exitCode`. */
+export function finishChild(proc: ChildProcess, text: string, exitCode: number): void {
+  emitChildEvents(proc, [assistantEnd(text)]);
+  proc.emit("close", exitCode);
 }

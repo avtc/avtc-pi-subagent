@@ -1,12 +1,9 @@
 // SPDX-License-Identifier: MIT
 // SPDX-FileCopyrightText: 2026 avtc <tarasenkov@gmail.com>
 
-import type { ChildProcess } from "node:child_process";
-import type { EventEmitter } from "node:events";
 import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { AgentDiscoveryResult } from "../src/agents.js";
-import { _resetAllTestHooks, _setDiscoverAgents, _setSpawn } from "../src/extension.js";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { _resetAllTestHooks } from "../src/extension.js";
 import {
   _getCall,
   _getRun,
@@ -17,11 +14,13 @@ import {
   sharedProcessRegistry,
 } from "../src/run-registry.js";
 import {
-  createFakeProcess,
+  createDispatchHarness,
+  type DispatchHarness,
   EXIT_CODE_SUCCESS,
+  finishChild,
   injectEmptyModelConfig,
-  registerSubagentExtension,
   setTestSettings,
+  waitForProcs,
 } from "./test-helpers.js";
 
 const NEW_RUN = {
@@ -34,6 +33,9 @@ const NEW_RUN = {
   modelIgnored: undefined,
 };
 const FOREGROUND = false;
+const NO_STDIN = false;
+const NO_SIGNAL: AbortSignal | undefined = undefined;
+const NO_UPDATES: Parameters<ToolDefinition["execute"]>[3] = undefined;
 
 describe("run registry", () => {
   beforeEach(() => _resetRunRegistry());
@@ -68,95 +70,48 @@ describe("run registry", () => {
 });
 
 describe("dispatch records every run in the registry", () => {
-  const spawnMock = vi.fn();
-  const procs: ChildProcess[] = [];
+  let h: DispatchHarness;
   let tool: ToolDefinition;
-  const ctx = { cwd: process.cwd(), hasUI: false } as unknown as Parameters<ToolDefinition["execute"]>[4];
-
-  const AGENTS = {
-    agents: [
-      { name: "worker", description: "w", filePath: "/tmp/worker.md", systemPrompt: "p", model: "front/matter" },
-      { name: "reviewer", description: "r", filePath: "/tmp/reviewer.md", systemPrompt: "p" },
-    ],
-    bundledAgents: [],
-    projectAgentsDir: null,
-    extensionAgentDirs: [],
-    overrideNames: new Set(),
-  };
 
   beforeEach(() => {
     _resetAllTestHooks();
     setTestSettings(null);
     injectEmptyModelConfig();
-    procs.length = 0;
-    spawnMock.mockReset();
-    spawnMock.mockImplementation(() => {
-      const p = createFakeProcess();
-      procs.push(p);
-      return p;
-    });
-    _setSpawn(spawnMock);
-    _setDiscoverAgents(() => AGENTS as unknown as AgentDiscoveryResult);
-    const registrations: ToolDefinition[] = [];
-    registerSubagentExtension({ registrations });
-    tool = registrations[0];
+    h = createDispatchHarness([{ name: "worker", model: "front/matter" }, { name: "reviewer" }], NO_STDIN);
+    tool = h.tools.get("subagent") as ToolDefinition;
   });
 
   afterEach(() => _resetAllTestHooks());
 
-  const waitForProcs = async (n: number) => {
-    const start = Date.now();
-    while (procs.length < n) {
-      if (Date.now() - start > 2000) throw new Error(`expected ${n} spawns, got ${procs.length}`);
-      await new Promise((r) => setTimeout(r, 1));
-    }
-  };
-
-  const finish = (proc: ChildProcess, text: string, exitCode: number) => {
-    (proc.stdout as EventEmitter).emit(
-      "data",
-      Buffer.from(
-        `${JSON.stringify({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text }] } })}\n`,
-      ),
-    );
-    proc.emit("close", exitCode);
-  };
-
   const sessionArg = (callIndex: number) => {
-    const args = spawnMock.mock.calls[callIndex]?.[1] as string[];
+    const args = h.spawnMock.mock.calls[callIndex]?.[1] as string[];
     return args[args.indexOf("--session") + 1];
   };
 
   it("single: one call, one run with model + the session file the child is started with", async () => {
-    const pending = tool.execute("id", { agent: "worker", task: "do it" }, undefined, undefined, ctx);
-    await waitForProcs(1);
+    const pending = tool.execute("id", { agent: "worker", task: "do it" }, NO_SIGNAL, NO_UPDATES, h.ctx);
+    await waitForProcs(h.procs, 1);
     const run = _getRun("s1");
-    expect(run?.status).toBe("queued");
+    expect(run?.status).toBe("running");
     expect(run?.model).toBe("front/matter");
     expect(run?.sessionFile).toBe(sessionArg(0));
-    finish(procs[0], "done", EXIT_CODE_SUCCESS);
+    finishChild(h.procs[0], "done", EXIT_CODE_SUCCESS);
     await pending;
     expect(run?.status).toBe("completed");
-    expect(run?.result?.output).toBe("done");
+    expect(run?.result?.finalAnswer).toBe("done");
+    expect(run?.handle).toBeUndefined();
     expect(_getCall("c1")).toMatchObject({ mode: "single", runIds: ["s1"], state: "finished", background: false });
   });
 
   it("parallel: one run per task, each with its own status", async () => {
-    const pending = tool.execute(
-      "id",
-      {
-        tasks: [
-          { agent: "worker", task: "a" },
-          { agent: "reviewer", task: "b" },
-        ],
-      },
-      undefined,
-      undefined,
-      ctx,
-    );
-    await waitForProcs(2);
-    finish(procs[0], "ok", EXIT_CODE_SUCCESS);
-    finish(procs[1], "bad", 1);
+    const tasks = [
+      { agent: "worker", task: "a" },
+      { agent: "reviewer", task: "b" },
+    ];
+    const pending = tool.execute("id", { tasks }, NO_SIGNAL, NO_UPDATES, h.ctx);
+    await waitForProcs(h.procs, 2);
+    finishChild(h.procs[0], "ok", EXIT_CODE_SUCCESS);
+    finishChild(h.procs[1], "bad", 1);
     await pending;
     expect(_getCall("c1")?.runIds).toEqual(["s1", "s2"]);
     expect(_getRun("s1")?.status).toBe("completed");
@@ -164,24 +119,17 @@ describe("dispatch records every run in the registry", () => {
   });
 
   it("chain: steps after a failure are marked skipped; started steps carry the substituted task", async () => {
-    const pending = tool.execute(
-      "id",
-      {
-        chain: [
-          { agent: "worker", task: "first" },
-          { agent: "worker", task: "second after {previous}" },
-          { agent: "reviewer", task: "third" },
-        ],
-      },
-      undefined,
-      undefined,
-      ctx,
-    );
-    await waitForProcs(1);
+    const chain = [
+      { agent: "worker", task: "first" },
+      { agent: "worker", task: "second after {previous}" },
+      { agent: "reviewer", task: "third" },
+    ];
+    const pending = tool.execute("id", { chain }, NO_SIGNAL, NO_UPDATES, h.ctx);
+    await waitForProcs(h.procs, 1);
     expect(_getCall("c1")?.runIds).toEqual(["s1", "s2", "s3"]); // all steps known at dispatch
-    finish(procs[0], "out1", EXIT_CODE_SUCCESS);
-    await waitForProcs(2);
-    finish(procs[1], "", 1);
+    finishChild(h.procs[0], "out1", EXIT_CODE_SUCCESS);
+    await waitForProcs(h.procs, 2);
+    finishChild(h.procs[1], "", 1);
     await pending;
     expect(_getRun("s2")?.task).toBe("second after out1");
     expect(_getRun("s2")?.status).toBe("failed");
