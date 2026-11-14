@@ -27,8 +27,8 @@ export type ToolRendererLookup = (toolName: string) => ToolDefinition | undefine
 type ToolItem = Extract<TranscriptItem, { kind: "tool" }>;
 type DrawableItem = Exclude<TranscriptItem, { kind: "compaction" }>;
 
-/** Show thinking blocks (the full view is for inspecting what the subagent did). */
-const SHOW_THINKING = false;
+/** Thinking blocks stay visible (the full view is for inspecting what the subagent did). */
+const HIDE_THINKING = false;
 const NO_TOOL_OPTIONS = undefined;
 
 /** Draws transcripts, reusing one component per transcript item across refreshes. */
@@ -57,7 +57,7 @@ export class TranscriptView {
     else if (item.kind === "assistant") {
       created = new AssistantMessageComponent(
         item.message as unknown as ConstructorParameters<typeof AssistantMessageComponent>[0],
-        SHOW_THINKING,
+        HIDE_THINKING,
         getMarkdownTheme(),
       );
     } else {
@@ -118,7 +118,7 @@ export class TranscriptView {
             role: "assistant",
             content: [{ type: "text", text: tail.trimStart() }],
           } as unknown as ConstructorParameters<typeof AssistantMessageComponent>[0],
-          SHOW_THINKING,
+          HIDE_THINKING,
           getMarkdownTheme(),
         );
         lines.push(...partial.render(width));

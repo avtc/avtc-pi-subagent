@@ -256,6 +256,22 @@ describe("selectable models + schema variant are frozen between refresh points",
     expect(fields.chain).not.toContain("model");
   });
 
+  it("an empty agent-selectable-models list offers no model fields (no model may be chosen)", () => {
+    setTestSettings(null);
+    _setLoadSubagentModelConfig(() => ({
+      "subagent-models": {},
+      "default-model": null,
+      "agent-selectable-models": [],
+    }));
+    const { registrations, emitter } = registerExtension();
+    emitter.emit("session_start", { type: "session_start", reason: "startup" }, ctxWith(AVAILABLE));
+    const tool = last(registrations);
+    expect(tool.description).not.toContain("Models you may pass");
+    const fields = schemaFields(tool);
+    expect(fields.call).not.toContain("model");
+    expect(fields.task).not.toContain("model");
+  });
+
   it("override on: the schema offers call-level and per-item model fields", () => {
     setTestSettings(null);
     const { registrations, emitter } = registerExtension();

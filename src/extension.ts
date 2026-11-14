@@ -700,10 +700,11 @@ export default function subagentExtension(pi: ExtensionAPI): void {
           content: [
             {
               type: "text",
-              text: `Invalid parameters. Provide exactly one mode.\nAvailable agents: ${available}`,
+              text: `${background ? REJECTED_PREFIX : ""}Invalid parameters. Provide exactly one mode.\nAvailable agents: ${available}`,
             },
           ],
           details: makeDetails("single")([]),
+          isError: true,
         };
       }
       if (outcome.kind === "too-many") {
@@ -715,6 +716,7 @@ export default function subagentExtension(pi: ExtensionAPI): void {
             },
           ],
           details: makeDetails("parallel")([]),
+          isError: true,
         };
       }
 
@@ -860,8 +862,9 @@ export default function subagentExtension(pi: ExtensionAPI): void {
   // behavior immediately but reach the description only here). Idempotent: re-registers only
   // when the description or the schema variant actually changed.
   const refreshTool = (injected: AgentDiscoveryResult | undefined, ctx: ModelContext): void => {
-    const withModel = getSubagentSettings().modelOverride !== "off";
     const models = allowedModelsFor(ctx, availableModelRefs(ctx));
+    // An explicitly empty allowed set means no model may be chosen: offer no `model` parameter.
+    const withModel = getSubagentSettings().modelOverride !== "off" && models?.length !== 0;
     allowedModelsSnapshot = { models };
     const background = getSubagentSettings().backgroundSubagents && isRootSession();
     const description = buildDescription(injected, withModel ? models : NO_SELECTABLE_MODELS, background);

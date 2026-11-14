@@ -137,7 +137,7 @@ async function stop(id: string): Promise<ControlResult> {
   const call = getCall(id);
   if (call) {
     const active = runsOf(call).filter((r) => !isTerminal(r));
-    if (active.length === 0) return fail(`Subagent ${id} is not running (status: ${call.state}).`);
+    if (active.length === 0) return fail(`Call ${id} has no running subagents.`);
     const report = await stopRuns(call, active);
     const head = `Stopped call ${id} (${plural(active.length)}).`;
     return ok(report ? `${head}\n\n${report}` : head, NO_DETAILS);

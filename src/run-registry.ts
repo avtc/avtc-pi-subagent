@@ -101,7 +101,6 @@ interface RegistryState {
   /** Concurrency limit source — rebound by every activation (the settings accessor of the
    *  module instance that is current after a reload). */
   getLimit: () => number;
-  exitHookInstalled: boolean;
   /** Delivers a report to the current session; `null` between activations (e.g. during a
    *  /reload), when reports queue in `pendingReports`. */
   sink: ((report: ReportMessage) => void) | null;
@@ -111,10 +110,12 @@ interface RegistryState {
 }
 
 const REGISTRY_KEY = "__piSubagentRunRegistry";
+/** Set once the process exit hook is installed (kept outside the state, which resets and is versioned). */
+const EXIT_HOOK_KEY = "__piSubagentExitHook";
 /** Bumped when the stored shape changes incompatibly; a mismatched record is replaced. */
 const REGISTRY_VERSION = 1;
 
-type GlobalWithRegistry = typeof globalThis & { [REGISTRY_KEY]?: RegistryState };
+type GlobalWithRegistry = typeof globalThis & { [REGISTRY_KEY]?: RegistryState; [EXIT_HOOK_KEY]?: boolean };
 
 /** Default limit until an activation binds the settings-backed one. */
 const UNBOUND_LIMIT = Number.MAX_SAFE_INTEGER;
@@ -129,7 +130,6 @@ function createState(): RegistryState {
     processes: new ProcessRegistry(),
     gate: new ConcurrencyGate(() => state.getLimit()),
     getLimit: () => UNBOUND_LIMIT,
-    exitHookInstalled: false,
     sink: null,
     pendingReports: [],
     listeners: new Set(),
@@ -150,12 +150,12 @@ function state(): RegistryState {
 /** The process-wide child-process registry. Installs (once per process) the exit hook that
  *  terminates every still-running subagent child. */
 export function sharedProcessRegistry(): ProcessRegistry {
-  const s = state();
-  if (!s.exitHookInstalled) {
-    s.exitHookInstalled = true;
+  const g = globalThis as GlobalWithRegistry;
+  if (!g[EXIT_HOOK_KEY]) {
+    g[EXIT_HOOK_KEY] = true;
     process.on("exit", () => state().processes.terminateAll());
   }
-  return s.processes;
+  return state().processes;
 }
 
 /** The process-wide concurrency gate, its limit read through `getLimit` (rebound per activation). */
@@ -181,6 +181,14 @@ export function createCall(mode: ExecutionMode, background: boolean): SubagentCa
   };
   s.calls.set(call.id, call);
   return call;
+}
+
+/** Forget a call that never started (its planning failed), with its runs. */
+export function discardCall(call: SubagentCall): void {
+  const s = state();
+  for (const id of call.runIds) s.runs.delete(id);
+  s.calls.delete(call.id);
+  notifyRegistryChange();
 }
 
 /** Record a new run under `call` (status `queued`). */

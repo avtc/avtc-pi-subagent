@@ -3,10 +3,10 @@
 
 import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { _resetAllTestHooks } from "../src/extension.js";
+import { _modelResolvers, _resetAllTestHooks } from "../src/extension.js";
 import type { ReportDetails } from "../src/report.js";
 import { renderBackgroundStart, renderReportMessage } from "../src/report-render.js";
-import { getCall, getRun } from "../src/run-registry.js";
+import { getCall, getRun, listCalls, listRuns } from "../src/run-registry.js";
 import type { SubagentDetails } from "../src/types.js";
 import {
   collectText,
@@ -175,6 +175,38 @@ describe("background subagent calls (root session)", () => {
     const tasks = Array.from({ length: 17 }, (_, i) => ({ agent: "worker", task: `t${i}` }));
     const result = await tool.execute("id", { tasks }, NO_SIGNAL, NO_UPDATES, h.ctx);
     expect(textOf(result)).toBe("Call rejected, nothing started: Too many parallel tasks (17). Max is 16.");
+    expect(result.isError).toBe(true);
+  });
+
+  it("a call with no or two modes is a rejection too", async () => {
+    startSession();
+    const result = await tool.execute(
+      "id",
+      { agent: "worker", task: "a", tasks: [{ agent: "worker", task: "b" }] },
+      NO_SIGNAL,
+      NO_UPDATES,
+      h.ctx,
+    );
+    expect(result.isError).toBe(true);
+    expect(textOf(result)).toMatch(
+      /^Call rejected, nothing started: Invalid parameters\. Provide exactly one mode\.\nAvailable agents: /,
+    );
+  });
+
+  it("a planning failure leaves no call or queued runs behind", async () => {
+    startSession();
+    // Fails on the second item, after the first run was recorded.
+    _modelResolvers.push(({ agentName }) => {
+      if (agentName === "reviewer") throw new Error("resolver failed");
+      return undefined;
+    });
+    const tasks = [
+      { agent: "worker", task: "a" },
+      { agent: "reviewer", task: "b" },
+    ];
+    await expect(tool.execute("id", { tasks }, NO_SIGNAL, NO_UPDATES, h.ctx)).rejects.toThrow("resolver failed");
+    expect(listCalls()).toEqual([]);
+    expect(listRuns()).toEqual([]);
   });
 
   it("inside a subagent (child process) calls stay in the foreground", async () => {

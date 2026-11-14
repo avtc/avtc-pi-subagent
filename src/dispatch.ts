@@ -35,6 +35,7 @@ import {
   createCall,
   createRun,
   deliverReport,
+  discardCall,
   moveRunToCall,
   notifyRegistryChange,
   runsOf,
@@ -232,20 +233,26 @@ export async function planCall(params: DispatchParams, env: DispatchEnv, backgro
   }
   const call = createCall(picked.mode, background);
   const runs: PlannedRun[] = [];
-  for (const item of picked.items) {
-    const resolved = env.resolveModel(item.agent, item.requested);
-    const forkSessionFile = await env.resolveForkSessionFile(item.agent, item.forkStep);
-    const sessionFile = forkSessionFile ?? getSubagentSessionFile(env.cwd, env.runId, item.agent, item.step);
-    const run = createRun(call, {
-      agent: item.agent,
-      task: item.task,
-      cwd: item.cwd,
-      sessionFile,
-      isFork: forkSessionFile !== undefined,
-      model: resolved.model,
-      modelIgnored: resolved.ignored,
-    });
-    runs.push({ run, step: item.step, options: env.runOptions(resolved, forkSessionFile, sessionFile) });
+  try {
+    for (const item of picked.items) {
+      const resolved = env.resolveModel(item.agent, item.requested);
+      const forkSessionFile = await env.resolveForkSessionFile(item.agent, item.forkStep);
+      const sessionFile = forkSessionFile ?? getSubagentSessionFile(env.cwd, env.runId, item.agent, item.step);
+      const run = createRun(call, {
+        agent: item.agent,
+        task: item.task,
+        cwd: item.cwd,
+        sessionFile,
+        isFork: forkSessionFile !== undefined,
+        model: resolved.model,
+        modelIgnored: resolved.ignored,
+      });
+      runs.push({ run, step: item.step, options: env.runOptions(resolved, forkSessionFile, sessionFile) });
+    }
+  } catch (error) {
+    // Nothing started: leave no active call or queued runs behind.
+    discardCall(call);
+    throw error;
   }
   return { kind: "plan", plan: { call, runs } };
 }

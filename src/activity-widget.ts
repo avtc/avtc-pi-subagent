@@ -17,7 +17,7 @@ const WIDGET_KEY = "subagents";
 /** setWidget content that removes the widget. */
 const CLEAR_WIDGET: ((tui: unknown, theme: ThemeLike) => Text) | undefined = undefined;
 /** Coalesce bursts of registry changes (a parallel call starting many runs) into one repaint. */
-const REFRESH_DELAY_MS = 100;
+const REFRESH_DELAY_MS = 250;
 
 /** The UI surface the widget draws on (the session context's `ui`). */
 export interface WidgetUi {

@@ -232,6 +232,15 @@ describe("subagent_control", () => {
       await settle();
       expect(textOf(await ctl({ action: "stop", id: "s1" }))).toBe("Subagent s1 is not running (status: completed).");
     });
+
+    it("a call without running subagents says so", async () => {
+      setup({}, NO_STDIN);
+      await dispatch({ agent: "worker", task: "a" });
+      await waitForProcs(h.procs, 1);
+      finishChild(h.procs[0], "done", EXIT_CODE_SUCCESS);
+      await settle();
+      expect(textOf(await ctl({ action: "stop", id: "c1" }))).toBe("Call c1 has no running subagents.");
+    });
   });
 
   describe("continue", () => {
