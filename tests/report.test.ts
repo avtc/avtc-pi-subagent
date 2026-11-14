@@ -11,7 +11,7 @@ import type { ExecutionMode } from "../src/types.js";
 const NOT_IGNORED = undefined;
 
 function call(mode: ExecutionMode, runIds: string[]): SubagentCall {
-  return { id: "c1", mode, runIds, background: true, state: "finished" };
+  return { id: "c1", mode, runIds, background: true, state: "finished", delivered: false, finished: undefined };
 }
 
 function run(

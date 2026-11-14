@@ -88,11 +88,20 @@ export interface SingleResult {
   testsRan: boolean;
 }
 
+/** What a background call started (rendered as the static tool row). */
+export interface BackgroundStartDetails {
+  callId: string;
+  /** `model` is the display label (model, or pi's default, plus an ignored-request note). */
+  runs: Array<{ id: string; agent: string; model: string }>;
+}
+
 /** Details for the subagent tool result. */
 export interface SubagentDetails {
   mode: "single" | "parallel" | "chain";
   projectAgentsDir: string | null;
   results: SingleResult[];
+  /** Set when the call was started in the background (results arrive in a follow-up report). */
+  background?: BackgroundStartDetails;
 }
 
 /** Progress overrides for createDefaultProgress. */

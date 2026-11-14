@@ -19,6 +19,7 @@ import { ConcurrencyGate } from "./concurrency.js";
 import { ProcessRegistry } from "./lifecycle.js";
 import type { IgnoredModelRequest } from "./model-resolution.js";
 import type { RunHandle } from "./process-runner.js";
+import type { ReportDetails } from "./report.js";
 import { createTranscript, type Transcript } from "./transcript.js";
 import type { ExecutionMode, SingleResult } from "./types.js";
 
@@ -62,6 +63,16 @@ export interface SubagentCall {
   readonly runIds: string[];
   readonly background: boolean;
   state: "active" | "finished" | "abandoned";
+  /** Whether the call's outcome reached the agent (follow-up report, or inline in a tool result). */
+  delivered: boolean;
+  /** Settles when every run of a background call is terminal. */
+  finished: Promise<void> | undefined;
+}
+
+/** A finished background call's report, as delivered to the session. */
+export interface ReportMessage {
+  text: string;
+  details: ReportDetails;
 }
 
 /** Fields the dispatcher supplies when it records a run. */
@@ -87,6 +98,10 @@ interface RegistryState {
    *  module instance that is current after a reload). */
   getLimit: () => number;
   exitHookInstalled: boolean;
+  /** Delivers a report to the current session; `null` between activations (e.g. during a
+   *  /reload), when reports queue in `pendingReports`. */
+  sink: ((report: ReportMessage) => void) | null;
+  pendingReports: ReportMessage[];
 }
 
 const REGISTRY_KEY = "__piSubagentRunRegistry";
@@ -109,6 +124,8 @@ function createState(): RegistryState {
     gate: new ConcurrencyGate(() => state.getLimit()),
     getLimit: () => UNBOUND_LIMIT,
     exitHookInstalled: false,
+    sink: null,
+    pendingReports: [],
   };
   return state;
 }
@@ -145,7 +162,15 @@ export function sharedGate(getLimit: () => number): ConcurrencyGate {
 export function createCall(mode: ExecutionMode, background: boolean): SubagentCall {
   const s = state();
   s.callCounter += 1;
-  const call: SubagentCall = { id: `c${s.callCounter}`, mode, runIds: [], background, state: "active" };
+  const call: SubagentCall = {
+    id: `c${s.callCounter}`,
+    mode,
+    runIds: [],
+    background,
+    state: "active",
+    delivered: false,
+    finished: undefined,
+  };
   s.calls.set(call.id, call);
   return call;
 }
@@ -168,6 +193,39 @@ export function createRun(call: SubagentCall, init: NewRun): SubagentRun {
   s.runs.set(run.id, run);
   call.runIds.push(run.id);
   return run;
+}
+
+/** The runs of `call`, in dispatch order. */
+export function runsOf(call: SubagentCall): SubagentRun[] {
+  const runs = state().runs;
+  return call.runIds.map((id) => runs.get(id)).filter((r): r is SubagentRun => r !== undefined);
+}
+
+/** Deliver a report through the bound sink, or queue it until a sink is bound. A sink that throws
+ *  keeps the report queued for the next binding. */
+export function deliverReport(report: ReportMessage): void {
+  const s = state();
+  if (!s.sink) {
+    s.pendingReports.push(report);
+    return;
+  }
+  try {
+    s.sink(report);
+  } catch {
+    s.pendingReports.push(report);
+  }
+}
+
+/** Bind the current session's report sink and flush the reports queued while none was bound. */
+export function bindReportSink(sink: (report: ReportMessage) => void): void {
+  const s = state();
+  s.sink = sink;
+  for (const report of s.pendingReports.splice(0)) deliverReport(report);
+}
+
+/** Unbind the sink (the session that owned it is going away); later reports queue. */
+export function unbindReportSink(): void {
+  state().sink = null;
 }
 
 /** @internal Test-only: drop all calls/runs, reset the id counters, and start a fresh gate and

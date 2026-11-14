@@ -12,13 +12,17 @@
  *    status and live result snapshot current.
  */
 
+import * as path from "node:path";
 import type { AgentToolResult } from "@earendil-works/pi-agent-core";
 import type { AgentConfig } from "./agents.js";
 import type { ConcurrencyGate } from "./concurrency.js";
 import { applyForkSuffix, createForkedTask, getForkAgentSuffix } from "./fork.js";
 import type { ProcessRegistry } from "./lifecycle.js";
+import { log } from "./log.js";
 import type { IgnoredModelRequest } from "./model-resolution.js";
 import {
+  agentBlockReason,
+  cwdProblem,
   getSubagentSessionFile,
   mapWithConcurrencyLimit,
   NO_STEP,
@@ -26,10 +30,17 @@ import {
   runSingleAgent,
 } from "./process-runner.js";
 import { createPlaceholderResult } from "./progress-tracking.js";
-import { createCall, createRun, type SubagentCall, type SubagentRun } from "./run-registry.js";
+import { buildCallReport, buildReportDetails } from "./report.js";
+import { createCall, createRun, deliverReport, runsOf, type SubagentCall, type SubagentRun } from "./run-registry.js";
 import { appendTranscriptEvent } from "./transcript.js";
 import type { ExecutionMode, SingleResult, SubagentDetails } from "./types.js";
 import { isResultError } from "./types.js";
+
+const moduleLog = log.child("dispatch");
+
+/** A background call runs detached from the tool call's abort signal and update stream. */
+const NO_SIGNAL: AbortSignal | undefined = undefined;
+const NO_UPDATES: ((partial: AgentToolResult<SubagentDetails>) => void) | undefined = undefined;
 
 /** Max subagents one parallel call may run (after new+fork duplication). */
 export const MAX_PARALLEL_TASKS = 16;
@@ -68,6 +79,9 @@ export interface DispatchEnv {
   projectAgentsDir: string | null;
   processes: ProcessRegistry;
   gate: ConcurrencyGate;
+  /** `disabled-agents` / `hidden-agents` globs (background pre-validation). */
+  disabledGlobs: string[];
+  hiddenGlobs: string[];
   resolveModel(agentName: string, requested: string | undefined): ResolvedSubagentModel;
   /** Branch the parent session for a `-fork` agent (`undefined` for fresh agents). */
   resolveForkSessionFile(agentName: string, step: number | undefined): Promise<string | undefined>;
@@ -94,7 +108,8 @@ export interface CallPlan {
 export type PlanOutcome =
   | { kind: "plan"; plan: CallPlan }
   | { kind: "invalid-mode" }
-  | { kind: "too-many"; count: number };
+  | { kind: "too-many"; count: number }
+  | { kind: "rejected"; reason: string };
 
 type OnUpdate = (partial: AgentToolResult<SubagentDetails>) => void;
 
@@ -192,10 +207,20 @@ function planItems(
   };
 }
 
-/** Plan a call and record it (and its runs) in the run registry. */
+/** Plan a call and record it (and its runs) in the run registry. A background call is validated up
+ *  front (every agent dispatchable, every cwd usable) and rejected as a whole when any check fails,
+ *  so the error reaches the agent now instead of in a later report. */
 export async function planCall(params: DispatchParams, env: DispatchEnv, background: boolean): Promise<PlanOutcome> {
   const picked = planItems(params);
   if (picked.kind !== "items") return picked;
+  if (background) {
+    for (const item of picked.items) {
+      const reason =
+        agentBlockReason(env.agents, item.agent, env.disabledGlobs, env.hiddenGlobs) ??
+        cwdProblem(path.resolve(item.cwd ?? env.cwd));
+      if (reason) return { kind: "rejected", reason };
+    }
+  }
   const call = createCall(picked.mode, background);
   const runs: PlannedRun[] = [];
   for (const item of picked.items) {
@@ -262,7 +287,7 @@ async function runOne(
     run.status = result.progress.status === "stopped" ? "stopped" : isResultError(result) ? "failed" : "completed";
     return result;
   } catch (err) {
-    run.status = "stopped";
+    run.status = signal?.aborted ? "stopped" : "failed";
     throw err;
   } finally {
     run.handle = undefined;
@@ -293,6 +318,34 @@ export async function runCall(
   } finally {
     plan.call.state = "finished";
   }
+}
+
+/** Statuses after which a run no longer changes. */
+const TERMINAL: ReadonlySet<string> = new Set(["completed", "failed", "stopped", "skipped"]);
+
+/** Deliver a finished call's report unless it was already delivered (e.g. inline in a stop result)
+ *  or abandoned (its session went away). */
+function deliverCallReport(call: SubagentCall): void {
+  if (call.delivered || call.state === "abandoned") return;
+  call.delivered = true;
+  const runs = runsOf(call);
+  deliverReport({ text: buildCallReport(call, runs), details: buildReportDetails(call, runs) });
+}
+
+/** Run a planned call detached from the tool call; its report is delivered when every run is
+ *  terminal. Background runs never see the parent's abort signal (Esc does not stop them). */
+export function startBackgroundCall(plan: CallPlan, env: DispatchEnv): void {
+  plan.call.finished = runCall(plan, env, NO_SIGNAL, NO_UPDATES)
+    .then(
+      () => undefined,
+      (err: unknown) => {
+        moduleLog.error(`Background subagent call ${plan.call.id} failed unexpectedly`, err);
+        for (const planned of plan.runs) {
+          if (!TERMINAL.has(planned.run.status)) planned.run.status = "failed";
+        }
+      },
+    )
+    .then(() => deliverCallReport(plan.call));
 }
 
 async function runChain(

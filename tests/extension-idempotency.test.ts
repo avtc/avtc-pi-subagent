@@ -47,6 +47,9 @@ function makeMockPi(): { api: ExtensionAPI; emitter: EventEmitter; registrations
       registrations.push(tool);
     },
     registerCommand: vi.fn(),
+    registerMessageRenderer: vi.fn(),
+    registerShortcut: vi.fn(),
+    sendMessage: vi.fn(),
     appendEntry: vi.fn(),
     getSessionName: vi.fn(() => "idempotency-session"),
   } as unknown as ExtensionAPI;

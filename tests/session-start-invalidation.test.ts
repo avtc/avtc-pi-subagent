@@ -61,6 +61,9 @@ describe("session_start handler invalidates the model-config cache", () => {
       events: { on: vi.fn(), emit: vi.fn() } as unknown as ExtensionAPI["events"],
       registerTool: vi.fn(),
       registerCommand: vi.fn(),
+      registerMessageRenderer: vi.fn(),
+      registerShortcut: vi.fn(),
+      sendMessage: vi.fn(),
       appendEntry: vi.fn(),
       getSessionName: vi.fn(() => "config-invalidation-session"),
     } as unknown as ExtensionAPI);

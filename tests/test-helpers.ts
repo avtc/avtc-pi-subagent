@@ -65,6 +65,8 @@ export function setTestSettings(overrides: Partial<SubagentSettings> | null): Su
   const settings: SubagentSettings = {
     ...subagentSettingsDefaults(),
     subagentTimeoutMs: 600_000,
+    // Foreground by default so a dispatch test gets its results inline; background tests opt in.
+    backgroundSubagents: false,
     ...(overrides ?? {}),
   };
   _setGetSubagentSettings(() => settings);
@@ -197,6 +199,9 @@ export function registerSubagentExtension(opts: RegisterExtensionOptions): {
       registrations.push(tool);
     },
     registerCommand: vi.fn(),
+    registerMessageRenderer: vi.fn(),
+    registerShortcut: vi.fn(),
+    sendMessage: vi.fn(),
     appendEntry: vi.fn(),
     getSessionName: vi.fn(() => opts.sessionName ?? "test-session"),
     ...(opts.extra ?? {}),

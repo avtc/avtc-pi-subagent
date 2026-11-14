@@ -76,6 +76,9 @@ describe("tool description refreshed in session_start includes integration agent
         registrations.push(tool);
       },
       registerCommand: vi.fn(),
+      registerMessageRenderer: vi.fn(),
+      registerShortcut: vi.fn(),
+      sendMessage: vi.fn(),
       appendEntry: vi.fn(),
       getSessionName: vi.fn(() => "desc-refresh-session"),
     } as unknown as ExtensionAPI);
@@ -183,6 +186,9 @@ describe("selectable models + schema variant are frozen between refresh points",
         registrations.push(tool);
       },
       registerCommand: vi.fn(),
+      registerMessageRenderer: vi.fn(),
+      registerShortcut: vi.fn(),
+      sendMessage: vi.fn(),
       appendEntry: vi.fn(),
       getSessionName: vi.fn(() => "models-freeze-session"),
     } as unknown as ExtensionAPI);

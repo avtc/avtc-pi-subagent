@@ -289,6 +289,42 @@ export function findAgentByName(
   return base ? { agent: base, baseName } : undefined;
 }
 
+/**
+ * Why `agentName` cannot be dispatched, or `undefined` when it can: unknown agent (the listing
+ * excludes hidden / disabled names — a hidden agent is still callable, but advertising it defeats
+ * the hiding), or disabled by policy. `disabled-agents` matches BOTH the requested name (e.g.
+ * "reviewer-fork") AND the resolved base name ("reviewer") — the one config key that can express
+ * fork-variant-specific disabling.
+ */
+export function agentBlockReason(
+  agents: AgentConfig[],
+  agentName: string,
+  disabledGlobs: string[],
+  hiddenGlobs: string[],
+): string | undefined {
+  const found = findAgentByName(agents, agentName);
+  if (!found) {
+    const visible = agents.filter((a) => isVisible(a, hiddenGlobs, disabledGlobs));
+    const available = visible.map((a) => `"${a.name}"`).join(", ") || "none";
+    return `Unknown agent: "${agentName}". Available agents: ${available}.`;
+  }
+  const names = found.baseName ? [agentName, found.baseName] : [agentName];
+  if (names.some((nm) => disabledGlobs.some((g) => compileGlob(g).test(nm)))) {
+    return `Agent "${agentName}" is disabled by policy.`;
+  }
+  return undefined;
+}
+
+/** Why `resolvedCwd` cannot host a subagent (missing / not a directory), or `undefined`. */
+export function cwdProblem(resolvedCwd: string): string | undefined {
+  try {
+    if (!_fsProxy.statSync(resolvedCwd).isDirectory()) return `Subagent cwd is not a directory: ${resolvedCwd}`;
+    return undefined;
+  } catch {
+    return `Subagent cwd does not exist: ${resolvedCwd}`;
+  }
+}
+
 /** How long a stopped RPC child gets to abort its turn and exit before it is terminated. */
 const STOP_GRACE_MS = 10_000;
 
@@ -345,28 +381,9 @@ export async function runSingleAgent(
     hiddenAgentGlobs,
   } = options;
 
+  const blocked = agentBlockReason(agents, agentName, disabledAgentGlobs ?? [], hiddenAgentGlobs ?? []);
   const found = findAgentByName(agents, agentName);
-
-  if (!found) {
-    // Filter the available-agent list so hidden/disabled names are not leaked in the error
-    // response (a hidden agent is still callable, but advertising it defeats the hiding).
-    const visible = agents.filter((a) => isVisible(a, hiddenAgentGlobs ?? [], disabledAgentGlobs ?? []));
-    const available = visible.map((a) => `"${a.name}"`).join(", ") || "none";
-    return failedPlaceholder(agentName, task, step, `Unknown agent: "${agentName}". Available agents: ${available}.`);
-  }
-
-  // Disabled-by-policy guard: disabled-agents matches BOTH the requested name (e.g.
-  // "reviewer-fork") AND the resolved base name ("reviewer") — the one config key that can
-  // express fork-variant-specific disabling. A match rejects the spawn with a placeholder
-  // (the agent is hidden from announcements AND cannot be dispatched).
-  const disabledGlobs = disabledAgentGlobs ?? [];
-  if (disabledGlobs.length > 0) {
-    const names = found.baseName ? [agentName, found.baseName] : [agentName];
-    const isDisabled = names.some((nm) => disabledGlobs.some((g) => compileGlob(g).test(nm)));
-    if (isDisabled) {
-      return failedPlaceholder(agentName, task, step, `Agent "${agentName}" is disabled by policy.`);
-    }
-  }
+  if (blocked || !found) return failedPlaceholder(agentName, task, step, blocked ?? "");
 
   // Depth guard: block spawning if budget exhausted
   const settings = getSubagentSettings();
@@ -521,13 +538,7 @@ export async function runSingleAgent(
     }
 
     const resolvedCwd = path.resolve(cwd ?? defaultCwd);
-    let cwdError: string | undefined;
-    try {
-      const stat = _fsProxy.statSync(resolvedCwd);
-      if (!stat.isDirectory()) cwdError = `Subagent cwd is not a directory: ${resolvedCwd}`;
-    } catch {
-      cwdError = `Subagent cwd does not exist: ${resolvedCwd}`;
-    }
+    const cwdError = cwdProblem(resolvedCwd);
     if (cwdError) {
       currentResult.exitCode = 1;
       currentResult.stderr = cwdError;

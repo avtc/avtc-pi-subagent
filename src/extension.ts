@@ -29,7 +29,14 @@ import {
 } from "./agents.js";
 import { detectIntegrationCollisions, formatCollisionMessage } from "./collision-detection.js";
 import { getSubagentConcurrency } from "./concurrency.js";
-import { type DispatchEnv, MAX_PARALLEL_TASKS, planCall, type ResolvedSubagentModel, runCall } from "./dispatch.js";
+import {
+  type DispatchEnv,
+  MAX_PARALLEL_TASKS,
+  planCall,
+  type ResolvedSubagentModel,
+  runCall,
+  startBackgroundCall,
+} from "./dispatch.js";
 import {
   _resetForkGuardDeps,
   buildForkInstruction,
@@ -94,8 +101,15 @@ import {
   truncateTask,
   truncateThemedLine,
 } from "./rendering.js";
-import { buildCallReport } from "./report.js";
-import { _resetRunRegistry, sharedGate, sharedProcessRegistry } from "./run-registry.js";
+import { buildCallReport, buildStartedText, describeModel, type ReportDetails } from "./report.js";
+import { renderBackgroundStart, renderReportMessage } from "./report-render.js";
+import {
+  _resetRunRegistry,
+  bindReportSink,
+  sharedGate,
+  sharedProcessRegistry,
+  unbindReportSink,
+} from "./run-registry.js";
 import { _resetGetSubagentSettings, getSubagentSettings, initSubagentSettings } from "./settings-ui.js";
 import {
   _resetSkillResolution,
@@ -127,8 +141,19 @@ type GlobalWithWired = typeof globalThis & { [WIRED_KEY]?: boolean };
  *  function then discovers fresh). Named per the no-bare-literals convention. */
 const NO_DISCOVERY_INJECTION: AgentDiscoveryResult | undefined = undefined;
 
-/** planCall background flag for a call whose results are returned inline. */
-const FOREGROUND = false;
+/** Custom message type of a background call's follow-up report. */
+const REPORT_MESSAGE_TYPE = "subagent-report";
+
+/** Prefix of a background call rejected by pre-validation. */
+const REJECTED_PREFIX = "Call rejected, nothing started: ";
+
+/** buildDescription flag before the first refresh point (settings / root-ness known at session start). */
+const NOT_ANNOUNCING_BACKGROUND = false;
+
+/** Whether this process is the root (interactive) session rather than a subagent child. */
+function isRootSession(): boolean {
+  return !process.env.PI_SUBAGENT_CHILD_AGENT;
+}
 
 /** Sentinel for buildDescription: no selectable-model list to announce. */
 const NO_SELECTABLE_MODELS: AllowedModels = null;
@@ -447,7 +472,11 @@ export default function subagentExtension(pi: ExtensionAPI): void {
    * pi.registerTool keys tools by name in a Map, so re-registering updates
    * the description in place and calls refreshTools.
    */
-  const buildDescription = (injected: AgentDiscoveryResult | undefined, selectableModels: AllowedModels): string => {
+  const buildDescription = (
+    injected: AgentDiscoveryResult | undefined,
+    selectableModels: AllowedModels,
+    background: boolean,
+  ): string => {
     const discovery = injected ?? _cachedDiscover(process.cwd());
     const { hidden, disabled } = loadVisibilityGlobs();
     const list = formatVisibleAgentList(discovery.agents, hidden, disabled);
@@ -465,6 +494,11 @@ export default function subagentExtension(pi: ExtensionAPI): void {
     if (selectableModels && selectableModels.length > 0) {
       parts.push(`Models you may pass in \`model\`: ${selectableModels.join(", ")}.`);
     }
+    if (background) {
+      parts.push(
+        "Calls run in the background: the tool returns subagent ids and session files immediately, and one report per call arrives later as a follow-up message.",
+      );
+    }
     return parts.join(" ");
   };
 
@@ -476,7 +510,7 @@ export default function subagentExtension(pi: ExtensionAPI): void {
   const subagentTool: ToolDefinition<typeof SubagentParams, SubagentDetails> = {
     name: "subagent",
     label: "Subagent",
-    description: buildDescription(NO_DISCOVERY_INJECTION, NO_SELECTABLE_MODELS),
+    description: buildDescription(NO_DISCOVERY_INJECTION, NO_SELECTABLE_MODELS, NOT_ANNOUNCING_BACKGROUND),
     parameters: SubagentParams,
 
     async execute(_toolCallId, params, signal, onUpdate, ctx) {
@@ -617,12 +651,24 @@ export default function subagentExtension(pi: ExtensionAPI): void {
         projectAgentsDir: discovery.projectAgentsDir,
         processes: registry,
         gate,
+        disabledGlobs,
+        hiddenGlobs,
         resolveModel: resolveModelForAgent,
         resolveForkSessionFile: (agentName, step) => resolveForkSessionFile(agentName, runId, step),
         runOptions: buildRunOptions,
       };
 
-      const outcome = await planCall(params, env, FOREGROUND);
+      // Background calls exist only in the root session: a nested subagent's process lives only
+      // while its own turn runs, so it could never receive a later report.
+      const background = getSubagentSettings().backgroundSubagents && isRootSession();
+      const outcome = await planCall(params, env, background);
+      if (outcome.kind === "rejected") {
+        return {
+          content: [{ type: "text", text: `${REJECTED_PREFIX}${outcome.reason}` }],
+          details: makeDetails("single")([]),
+          isError: true,
+        };
+      }
       if (outcome.kind === "invalid-mode") {
         const available = formatVisibleAgentList(agents, hiddenGlobs, disabledGlobs);
         return {
@@ -640,7 +686,7 @@ export default function subagentExtension(pi: ExtensionAPI): void {
           content: [
             {
               type: "text",
-              text: `Too many parallel tasks (${outcome.count}). Max is ${MAX_PARALLEL_TASKS}.`,
+              text: `${background ? REJECTED_PREFIX : ""}Too many parallel tasks (${outcome.count}). Max is ${MAX_PARALLEL_TASKS}.`,
             },
           ],
           details: makeDetails("parallel")([]),
@@ -648,6 +694,20 @@ export default function subagentExtension(pi: ExtensionAPI): void {
       }
 
       const { plan } = outcome;
+      if (background) {
+        startBackgroundCall(plan, env);
+        const started = plan.runs.map((p) => p.run);
+        return {
+          content: [{ type: "text", text: buildStartedText(plan.call, started) }],
+          details: {
+            ...makeDetails(plan.call.mode)([]),
+            background: {
+              callId: plan.call.id,
+              runs: started.map((r) => ({ id: r.id, agent: r.agent, model: describeModel(r.model, r.modelIgnored) })),
+            },
+          },
+        };
+      }
       const results = await runCall(plan, env, signal, onUpdate);
 
       const runs = plan.runs.map((p) => p.run);
@@ -681,6 +741,7 @@ export default function subagentExtension(pi: ExtensionAPI): void {
 
     renderResult(result, { expanded }, theme) {
       const details = result.details as SubagentDetails | undefined;
+      if (details?.background) return renderBackgroundStart(details.background, theme as ThemeLike);
       if (!details || details.results.length === 0) {
         const container = new Container();
         // Inline getLastTextContent: find last text content in result.content array
@@ -699,6 +760,11 @@ export default function subagentExtension(pi: ExtensionAPI): void {
   // bundled + user + project agents).
   pi.registerTool(subagentTool);
 
+  // Follow-up reports of background calls.
+  pi.registerMessageRenderer<ReportDetails>(REPORT_MESSAGE_TYPE, (message, { expanded }, theme) =>
+    message.details ? renderReportMessage(message.details, expanded, theme as ThemeLike) : undefined,
+  );
+
   // Re-register at the refresh points (session_start, after :ready so integration agents are
   // listed; and session_compact) — the only moments the description and schema may change, so
   // the prompt prefix stays byte-stable in between (settings edits mid-session change runtime
@@ -708,7 +774,8 @@ export default function subagentExtension(pi: ExtensionAPI): void {
     const withModel = getSubagentSettings().modelOverride !== "off";
     const models = allowedModelsFor(ctx, availableModelRefs(ctx));
     allowedModelsSnapshot = { models };
-    const description = buildDescription(injected, withModel ? models : NO_SELECTABLE_MODELS);
+    const background = getSubagentSettings().backgroundSubagents && isRootSession();
+    const description = buildDescription(injected, withModel ? models : NO_SELECTABLE_MODELS, background);
     const parameters = subagentParamsFor(withModel);
     if (description === subagentTool.description && parameters === subagentTool.parameters) return;
     subagentTool.description = description;
@@ -774,6 +841,20 @@ export default function subagentExtension(pi: ExtensionAPI): void {
       // function — the top-level interactive session is never self-restricted). Pass this
       // module's injected loader so there is ONE config-loader seam in the process.
       enforceChildToolPolicy(pi, discovery, globalSettingsDir, _loadSubagentConfig, resolveToolPolicy);
+      // Background reports reach the agent as follow-up messages that start a turn when it is
+      // idle. Bound per session (a /reload rebinds the new activation's pi and flushes reports
+      // that finished in between).
+      bindReportSink((report) => {
+        pi.sendMessage(
+          {
+            customType: REPORT_MESSAGE_TYPE,
+            content: [{ type: "text", text: report.text }],
+            display: true,
+            details: report.details,
+          },
+          { deliverAs: "followUp", triggerTurn: true },
+        );
+      });
     }),
   );
 
@@ -788,6 +869,7 @@ export default function subagentExtension(pi: ExtensionAPI): void {
   // Clean up on session shutdown
   _state.unsubs.push(
     safeOn(pi, "session_shutdown", () => {
+      unbindReportSink();
       watchdog?.stop();
       _state.cachedApi = null;
     }),

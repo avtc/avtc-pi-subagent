@@ -41,6 +41,9 @@ function registerTool() {
     on: vi.fn(),
     events: { on: vi.fn() },
     registerCommand: vi.fn(),
+    registerMessageRenderer: vi.fn(),
+    registerShortcut: vi.fn(),
+    sendMessage: vi.fn(),
     appendEntry: vi.fn(),
     getSessionName: vi.fn(() => "test-session"),
   } as unknown as ExtensionAPI);

@@ -12,8 +12,8 @@
 
 import type { IgnoredModelRequest, ModelIgnoredReason } from "./model-resolution.js";
 import { stripControlChars } from "./rendering.js";
-import type { SubagentCall, SubagentRun } from "./run-registry.js";
-import type { SingleResult } from "./types.js";
+import type { RunStatus, SubagentCall, SubagentRun } from "./run-registry.js";
+import type { ExecutionMode, SingleResult, UsageStats } from "./types.js";
 
 /** Max characters of a failure reason shown in a run header. */
 const FAILURE_REASON_MAX = 500;
@@ -66,17 +66,73 @@ function runBlock(run: SubagentRun, withAnswer: boolean): string {
   }
 }
 
+/** Outcome of a finished call: `<n>/<total> completed`, or where a chain stopped. */
+function callOutcome(call: SubagentCall, runs: readonly SubagentRun[]): string {
+  const total = runs.length;
+  const firstIncomplete = runs.findIndex((r) => r.status !== "completed");
+  if (call.mode === "chain" && firstIncomplete >= 0) return `chain stopped at step ${firstIncomplete + 1}/${total}`;
+  return `${runs.filter((r) => r.status === "completed").length}/${total} completed`;
+}
+
 /** Report text for a finished call: a header with the outcome, then one block per run. In a chain
  *  only the last executed step carries its answer (earlier answers were piped via `{previous}`). */
 export function buildCallReport(call: SubagentCall, runs: readonly SubagentRun[]): string {
-  const total = runs.length;
-  const completed = runs.filter((r) => r.status === "completed").length;
-  const firstIncomplete = runs.findIndex((r) => r.status !== "completed");
-  const outcome =
-    call.mode === "chain" && firstIncomplete >= 0
-      ? `chain stopped at step ${firstIncomplete + 1}/${total}.`
-      : `${completed}/${total} completed.`;
   const lastExecuted = call.mode === "chain" ? runs.findLastIndex((r) => r.status !== "skipped") : -1;
   const blocks = runs.map((run, i) => runBlock(run, call.mode !== "chain" || i === lastExecuted));
-  return [`Subagent call ${call.id} finished: ${outcome}`, ...blocks].join("\n\n");
+  return [`Subagent call ${call.id} finished: ${callOutcome(call, runs)}.`, ...blocks].join("\n\n");
+}
+
+/** Immediate result of a background call: ids, models, and session files of the started runs. */
+export function buildStartedText(call: SubagentCall, runs: readonly SubagentRun[]): string {
+  const count = `${runs.length} ${runs.length === 1 ? "subagent" : "subagents"}`;
+  const lines = runs.map(
+    (run) =>
+      `- ${run.id} ${run.agent} · model ${describeModel(run.model, run.modelIgnored)} · session: ${run.sessionFile}`,
+  );
+  return [
+    `Started in background: call ${call.id} (${count}). A single report for this call arrives as a follow-up message when all its subagents finish. Do not poll or wait: continue with independent work or end your turn.`,
+    ...lines,
+  ].join("\n");
+}
+
+/** One run of a delivered report, as rendered in the chat. */
+export interface ReportRunSummary {
+  id: string;
+  agent: string;
+  status: RunStatus;
+  model: string | undefined;
+  usage: UsageStats | undefined;
+  elapsedMs: number | undefined;
+  finalAnswer: string | undefined;
+  error: string | undefined;
+}
+
+/** Structured details of a delivered report (persisted with the message; kept small). */
+export interface ReportDetails {
+  callId: string;
+  mode: ExecutionMode;
+  outcome: string;
+  runs: ReportRunSummary[];
+}
+
+/** Details for the report message renderer. */
+export function buildReportDetails(call: SubagentCall, runs: readonly SubagentRun[]): ReportDetails {
+  return {
+    callId: call.id,
+    mode: call.mode,
+    outcome: callOutcome(call, runs),
+    runs: runs.map((run) => {
+      const r = run.result;
+      return {
+        id: run.id,
+        agent: run.agent,
+        status: run.status,
+        model: r?.model ?? run.model,
+        usage: r?.usage,
+        elapsedMs: r?.startTime !== undefined && r.endTime !== undefined ? r.endTime - r.startTime : undefined,
+        finalAnswer: run.status === "completed" ? r?.finalAnswer : undefined,
+        error: run.status === "failed" && r ? failureReason(r) : undefined,
+      };
+    }),
+  };
 }
