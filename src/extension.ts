@@ -65,6 +65,7 @@ import { getParentPid, ParentWatchdog } from "./lifecycle.js";
 import { log, NO_ERROR } from "./log.js";
 import { type AllowedModels, checkRequestedModel, computeAllowedModels, modelRef } from "./model-allowlist.js";
 import { type ModelResolverHook, resolveModelLayered } from "./model-resolution.js";
+import { createPanelActions } from "./panel-actions.js";
 import {
   _resetFs,
   _resetSpawn,
@@ -838,6 +839,7 @@ export default function subagentExtension(pi: ExtensionAPI): void {
           tui,
           theme as unknown as ThemeLike,
           new TranscriptView(tui, toolRenderers(ctx.cwd), ctx.cwd),
+          createPanelActions(() => createDispatchContext(ctx).env),
           () => done(),
         ),
       { overlay: true, overlayOptions: { width: "90%", maxHeight: "85%", anchor: "center" } },
@@ -958,7 +960,7 @@ export default function subagentExtension(pi: ExtensionAPI): void {
             display: true,
             details: report.details,
           },
-          { deliverAs: "followUp", triggerTurn: true },
+          { deliverAs: "followUp", triggerTurn: report.triggerTurn },
         );
       });
     }),

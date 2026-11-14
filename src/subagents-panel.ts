@@ -19,6 +19,7 @@ import {
   wrapTextWithAnsi,
 } from "@earendil-works/pi-tui";
 import { isTerminal } from "./dispatch.js";
+import { canContinue, type PanelActions } from "./panel-actions.js";
 import { createPlaceholderResult } from "./progress-tracking.js";
 import {
   agentName,
@@ -136,6 +137,7 @@ export class SubagentsPanel implements Component {
   private lastEntries: ListEntry[] = [];
   private following = true;
   private confirmStop: string | null = null;
+  /** The open text input (steer / continue), with its submit hint. */
   private steerInput: Input | null = null;
   private flash: { text: string; until: number } | null = null;
   private readonly timer: ReturnType<typeof setInterval>;
@@ -145,6 +147,7 @@ export class SubagentsPanel implements Component {
     private readonly tui: TUI,
     private readonly theme: ThemeLike,
     private readonly transcriptView: TranscriptView,
+    private readonly actions: PanelActions,
     private readonly close: () => void,
   ) {
     this.timer = setInterval(() => {
@@ -297,6 +300,7 @@ export class SubagentsPanel implements Component {
     if (this.detailMode === "full") hints.push("ctrl+o expand", "t progress");
     else hints.push("t transcript");
     if (run && this.canSteer(run)) hints.push("s steer");
+    if (run && canContinue(run)) hints.push("c continue");
     if (run && !isTerminal(run)) hints.push("x stop");
     hints.push("esc back");
     return [t.fg("dim", hints.join(" · "))];
@@ -358,21 +362,39 @@ export class SubagentsPanel implements Component {
     run.handle?.stop();
   }
 
-  private startSteer(run: SubagentRun): void {
-    const input = new Input({ prompt: `Steer ${run.id}: ` });
+  /** Open the footer's text input; `submit` gets the non-empty text. */
+  private openInput(prompt: string, submit: (text: string) => void): void {
+    const input = new Input({ prompt });
     input.focused = true;
     input.onEscape = () => {
       this.steerInput = null;
     };
     input.onSubmit = (text) => {
       this.steerInput = null;
-      if (!text.trim()) return;
+      if (text.trim()) submit(text);
+    };
+    this.steerInput = input;
+  }
+
+  private startSteer(run: SubagentRun): void {
+    this.openInput(`Steer ${run.id}: `, (text) => {
       const current = getRun(run.id);
       if (current && this.canSteer(current) && current.handle?.steer(text))
         this.note(this.theme.fg("success", "Sent."));
       else this.note(this.theme.fg("error", `Could not send to ${run.id}: ${current ? current.status : "unknown id"}`));
-    };
-    this.steerInput = input;
+    });
+  }
+
+  /** Continue a finished / stopped run with a new message (its report joins the chat without
+   *  starting the agent's turn). */
+  private startContinue(run: SubagentRun): void {
+    this.openInput(`Continue ${run.id}: `, (text) => {
+      const outcome = this.actions.continueRun(run.id, text);
+      if ("callId" in outcome) {
+        this.following = true;
+        this.note(this.theme.fg("success", `Continued ${run.id} in call ${outcome.callId}.`));
+      } else this.note(this.theme.fg("error", `Could not continue ${run.id}: ${outcome.error}`));
+    });
   }
 
   /** Second `x` on the same run stops it; any other key cancels the confirmation. */
@@ -443,6 +465,7 @@ export class SubagentsPanel implements Component {
     } else if (matchesKey(data, "t")) this.detailMode = this.detailMode === "full" ? "progress" : "full";
     else if (matchesKey(data, "ctrl+o") && this.detailMode === "full") this.transcriptView.toggleExpanded();
     else if (matchesKey(data, "s") && this.canSteer(run)) this.startSteer(run);
+    else if (matchesKey(data, "c") && canContinue(run)) this.startContinue(run);
     else if (matchesKey(data, "x")) {
       this.confirmStop = pendingStop;
       this.handleStopKey(run.id);

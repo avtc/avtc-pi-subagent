@@ -9,8 +9,7 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vite
 import { _resetAllTestHooks } from "../src/extension.js";
 import { getRun } from "../src/run-registry.js";
 import type { SubagentSettings } from "../src/schema.js";
-import { SubagentsPanel } from "../src/subagents-panel.js";
-import { TranscriptView } from "../src/transcript-view.js";
+import type { SubagentsPanel } from "../src/subagents-panel.js";
 import {
   createDispatchHarness,
   type DispatchHarness,
@@ -33,8 +32,6 @@ const ENTER = "\r";
 const DOWN = "\x1b[B";
 const PAGE_UP = "\x1b[5~";
 const PAGE_DOWN = "\x1b[6~";
-/** No tool renderers: every tool uses pi's generic rendering. */
-const NO_RENDERERS = () => undefined;
 
 const settle = async () => {
   for (let i = 0; i < 20; i++) await new Promise((r) => setTimeout(r, 1));
@@ -58,7 +55,19 @@ describe("subagents panel", () => {
     h = createDispatchHarness([{ name: "worker" }, { name: "reviewer" }], withStdin);
     h.emitter.emit("session_start", { type: "session_start", reason: "startup" }, h.ctx);
     await (h.tools.get("subagent") as ToolDefinition).execute("id", params, NO_SIGNAL, NO_UPDATES, h.ctx);
-    panel = new SubagentsPanel(tui, mockTheme, new TranscriptView(tui, NO_RENDERERS, process.cwd()), close);
+    panel = await openPanel(tui);
+  };
+
+  /** Open the panel the way pi does: through the registered shortcut (real wiring and actions). */
+  const openPanel = async (terminal: TUI): Promise<SubagentsPanel> => {
+    let opened: SubagentsPanel | undefined;
+    const custom = vi.fn((factory: (...args: unknown[]) => SubagentsPanel) => {
+      opened = factory(terminal, mockTheme, {}, close);
+      return Promise.resolve();
+    });
+    const shortcut = h.pi.registerShortcut.mock.calls[0][1] as { handler: (ctx: unknown) => Promise<void> };
+    await shortcut.handler({ ...h.ctx, mode: "tui", ui: { custom } });
+    return opened as SubagentsPanel;
   };
 
   const screen = () => panel.render(WIDTH).join("\n");
@@ -170,6 +179,43 @@ describe("subagents panel", () => {
     expect(getRun("s1")?.handle?.followUp("also\nadd tests")).toBe(true);
     panel.handleInput(ENTER);
     expect(screen()).toContain("→ follow-up: also add tests");
+  });
+
+  it("c continues a finished run in a new call; its report joins the chat without starting a turn", async () => {
+    await setup({}, NO_STDIN, { agent: "worker", task: "a" });
+    await waitForProcs(h.procs, 1);
+    finishChild(h.procs[0], "first answer", EXIT_CODE_SUCCESS);
+    await settle();
+    h.pi.sendMessage.mockClear();
+    const session = getRun("s1")?.sessionFile;
+    panel.handleInput(ENTER);
+    expect(screen()).toContain("t transcript · c continue · esc back");
+    panel.handleInput("c");
+    expect(screen()).toContain("Continue s1: ");
+    for (const ch of "go on") panel.handleInput(ch);
+    panel.handleInput(ENTER);
+    expect(screen()).toContain("Continued s1 in call c2.");
+    await waitForProcs(h.procs, 2);
+    const args = h.spawnMock.mock.calls[1][1] as string[];
+    expect(args[args.indexOf("--session") + 1]).toBe(session);
+    expect(args).toContain("go on");
+    finishChild(h.procs[1], "second answer", EXIT_CODE_SUCCESS);
+    await settle();
+    expect(h.pi.sendMessage).toHaveBeenCalledTimes(1);
+    const [message, options] = h.pi.sendMessage.mock.calls[0];
+    expect(message.content[0].text).toContain("second answer");
+    expect(options).toEqual({ deliverAs: "followUp", triggerTurn: false });
+  });
+
+  it("a running run cannot be continued from the panel", async () => {
+    await setup({}, NO_STDIN, { agent: "worker", task: "a" });
+    await waitForProcs(h.procs, 1);
+    panel.handleInput(ENTER);
+    expect(screen()).not.toContain("c continue");
+    panel.handleInput("c");
+    expect(screen()).not.toContain("Continue s1: ");
+    finishChild(h.procs[0], "done", EXIT_CODE_SUCCESS);
+    await settle();
   });
 
   it("JSON runs offer no steering", async () => {
@@ -293,7 +339,7 @@ describe("subagents panel", () => {
     await settle();
     const short = { requestRender: vi.fn(), terminal: { rows: 12, columns: WIDTH } } as unknown as TUI;
     panel.dispose();
-    panel = new SubagentsPanel(short, mockTheme, new TranscriptView(short, NO_RENDERERS, process.cwd()), close);
+    panel = await openPanel(short);
     const selected = () => panel.render(WIDTH).find((line) => line.includes("› "));
     expect(selected()).toContain("worker s1 ");
     panel.handleInput(PAGE_DOWN);
@@ -393,9 +439,10 @@ describe("subagents panel", () => {
     await settle();
   });
 
-  it("an empty session says so", () => {
+  it("an empty session says so", async () => {
     setTestSettings(null);
-    panel = new SubagentsPanel(tui, mockTheme, new TranscriptView(tui, NO_RENDERERS, process.cwd()), close);
+    h = createDispatchHarness([{ name: "worker" }], NO_STDIN);
+    panel = await openPanel(tui);
     expect(screen()).toContain("No subagents in this session.");
   });
 

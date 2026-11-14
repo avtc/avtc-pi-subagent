@@ -67,6 +67,8 @@ export interface SubagentCall {
   state: "active" | "finished" | "abandoned";
   /** Whether the call's outcome reached the agent (follow-up report, or inline in a tool result). */
   delivered: boolean;
+  /** Whether its follow-up report starts the agent's turn (not for calls the user started). */
+  triggerTurn: boolean;
   /** Settles when every run of a background call is terminal. */
   finished: Promise<void> | undefined;
   /** Final state of runs that a later call continued (so this call's report stays its own). */
@@ -77,6 +79,8 @@ export interface SubagentCall {
 export interface ReportMessage {
   text: string;
   details: ReportDetails;
+  /** Start the agent's turn with it (otherwise it joins the chat and the agent's next context). */
+  triggerTurn: boolean;
 }
 
 /** Fields the dispatcher supplies when it records a run. */
@@ -176,6 +180,7 @@ export function createCall(mode: ExecutionMode, background: boolean): SubagentCa
     background,
     state: "active",
     delivered: false,
+    triggerTurn: true,
     finished: undefined,
     snapshots: new Map(),
   };

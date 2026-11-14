@@ -395,7 +395,11 @@ function deliverCallReport(call: SubagentCall): void {
   if (call.delivered || call.state === "abandoned") return;
   call.delivered = true;
   const runs = runsOf(call);
-  deliverReport({ text: buildCallReport(call, runs), details: buildReportDetails(call, runs) });
+  deliverReport({
+    text: buildCallReport(call, runs),
+    details: buildReportDetails(call, runs),
+    triggerTurn: call.triggerTurn,
+  });
 }
 
 /** Run a planned call detached from the tool call; its report is delivered when every run is

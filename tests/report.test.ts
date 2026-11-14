@@ -18,6 +18,7 @@ function call(mode: ExecutionMode, runIds: string[]): SubagentCall {
     background: true,
     state: "finished",
     delivered: false,
+    triggerTurn: true,
     finished: undefined,
     snapshots: new Map(),
   };
