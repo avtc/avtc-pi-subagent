@@ -79,17 +79,36 @@ function callHeader(call: SubagentCall, runs: SubagentRun[], theme: ThemeLike): 
   return parts.join(" · ");
 }
 
-/** A run row of the list: whether it is selectable and which run it opens. */
+/** A run row of the list, keyed by call + run (a continued run is listed under each call). */
 interface ListEntry {
+  key: string;
   runId: string;
   firstLine: number;
+}
+
+/** The listed rows in display order (newest call first), without rendering them. */
+function listedRows(): Array<{ call: SubagentCall; runs: SubagentRun[] }> {
+  return listCalls()
+    .reverse()
+    .map((call) => ({ call, runs: runsOf(call) }))
+    .filter((row) => row.runs.length > 0);
+}
+
+function rowKey(call: SubagentCall, run: SubagentRun): string {
+  return `${call.id}/${run.id}`;
+}
+
+/** Row keys in display order. */
+function listedKeys(): string[] {
+  return listedRows().flatMap(({ call, runs }) => runs.map((run) => rowKey(call, run)));
 }
 
 export class SubagentsPanel implements Component {
   private view: "list" | "detail" = "list";
   /** Detail view mode: the expanded progress render, or the full transcript. */
   private detailMode: "progress" | "full" = "progress";
-  private selected = 0;
+  /** The selected row (call + run), kept stable while new calls appear above it. */
+  private selectedKey: string | null = null;
   private listScroll = 0;
   private detailRunId: string | null = null;
   private detailScroll = 0;
@@ -136,10 +155,10 @@ export class SubagentsPanel implements Component {
   private listEntries(width: number): { lines: string[]; entries: ListEntry[] } {
     const lines: string[] = [];
     const entries: ListEntry[] = [];
-    const calls = listCalls().reverse();
-    for (const call of calls) {
-      const runs = runsOf(call);
-      if (runs.length === 0) continue;
+    const keys = listedKeys();
+    const selected = this.selectedKey && keys.includes(this.selectedKey) ? this.selectedKey : keys[0];
+    this.selectedKey = selected ?? null;
+    for (const { call, runs } of listedRows()) {
       if (lines.length > 0) lines.push("");
       lines.push(callHeader(call, runs, this.theme));
       runs.forEach((run, i) => {
@@ -151,8 +170,9 @@ export class SubagentsPanel implements Component {
           DEFAULT_PARENT_PREFIX,
         ).render(width - 2);
         const shown = isTerminal(run) ? rendered.slice(0, 1) : rendered;
-        const marker = entries.length === this.selected ? this.theme.fg("accent", "› ") : "  ";
-        entries.push({ runId: run.id, firstLine: lines.length });
+        const key = rowKey(call, run);
+        const marker = key === selected ? this.theme.fg("accent", "› ") : "  ";
+        entries.push({ key, runId: run.id, firstLine: lines.length });
         shown.forEach((line, j) => {
           lines.push(`${j === 0 ? marker : "  "}${line}`);
         });
@@ -164,9 +184,8 @@ export class SubagentsPanel implements Component {
   private renderList(width: number): string[] {
     const { lines, entries } = this.listEntries(width);
     if (entries.length === 0) return [this.theme.fg("dim", "No subagents in this session.")];
-    this.selected = Math.min(this.selected, entries.length - 1);
     const height = this.bodyHeight();
-    const focus = entries[this.selected].firstLine;
+    const focus = (entries.find((e) => e.key === this.selectedKey) ?? entries[0]).firstLine;
     if (focus < this.listScroll) this.listScroll = focus;
     if (focus >= this.listScroll + height) this.listScroll = focus - height + 1;
     this.listScroll = Math.max(0, Math.min(this.listScroll, Math.max(0, lines.length - height)));
@@ -241,12 +260,19 @@ export class SubagentsPanel implements Component {
     this.flash = { text, until: Date.now() + FLASH_MS };
   }
 
-  private listedRunIds(): string[] {
-    return this.listEntries(this.tui.terminal.columns).entries.map((e) => e.runId);
+  private selectedRunId(): string | undefined {
+    const keys = listedKeys();
+    const key = this.selectedKey && keys.includes(this.selectedKey) ? this.selectedKey : keys[0];
+    return key?.slice(key.indexOf("/") + 1);
   }
 
-  private selectedRunId(): string | undefined {
-    return this.listedRunIds()[this.selected];
+  /** Move the selection by `delta` rows (clamped). */
+  private moveSelection(delta: number): void {
+    const keys = listedKeys();
+    if (keys.length === 0) return;
+    const current = this.selectedKey ? keys.indexOf(this.selectedKey) : 0;
+    const next = Math.max(0, Math.min(keys.length - 1, (current < 0 ? 0 : current) + delta));
+    this.selectedKey = keys[next];
   }
 
   private stop(runId: string): void {
@@ -306,9 +332,8 @@ export class SubagentsPanel implements Component {
       this.close();
       return;
     }
-    if (matchesKey(data, "up")) this.selected = Math.max(0, this.selected - 1);
-    else if (matchesKey(data, "down"))
-      this.selected = Math.max(0, Math.min(this.selected + 1, this.listedRunIds().length - 1));
+    if (matchesKey(data, "up")) this.moveSelection(-1);
+    else if (matchesKey(data, "down")) this.moveSelection(1);
     else if (matchesKey(data, "enter")) {
       const runId = this.selectedRunId();
       if (runId) {

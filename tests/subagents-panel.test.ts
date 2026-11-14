@@ -239,6 +239,26 @@ describe("subagents panel", () => {
     await settle();
   });
 
+  it("the selection stays on its run when a newer call appears above it", async () => {
+    await setup({}, NO_STDIN, { agent: "worker", task: "first" });
+    await waitForProcs(h.procs, 1);
+    expect(screen()).toMatch(/› └ \S worker s1 · first/);
+    await (h.tools.get("subagent") as ToolDefinition).execute(
+      "id2",
+      { agent: "reviewer", task: "second" },
+      NO_SIGNAL,
+      NO_UPDATES,
+      h.ctx,
+    );
+    await waitForProcs(h.procs, 2);
+    const text = screen();
+    expect(text).toMatch(/› └ \S worker s1 · first/); // still selected, now below the newer call
+    expect(text.indexOf("reviewer s2")).toBeLessThan(text.indexOf("worker s1"));
+    finishChild(h.procs[0], "a", EXIT_CODE_SUCCESS);
+    finishChild(h.procs[1], "b", EXIT_CODE_SUCCESS);
+    await settle();
+  });
+
   it("an empty session says so", () => {
     setTestSettings(null);
     panel = new SubagentsPanel(tui, mockTheme, new TranscriptView(tui, NO_RENDERERS, process.cwd()), close);
