@@ -31,6 +31,8 @@ const WIDTH = 120;
 const ESC = "\x1b";
 const ENTER = "\r";
 const DOWN = "\x1b[B";
+const PAGE_UP = "\x1b[5~";
+const PAGE_DOWN = "\x1b[6~";
 /** No tool renderers: every tool uses pi's generic rendering. */
 const NO_RENDERERS = () => undefined;
 
@@ -258,24 +260,47 @@ describe("subagents panel", () => {
     await settle();
   });
 
-  it("the selection stays on its run when a newer call appears above it", async () => {
+  it("active calls come first in start order, finished calls after them (latest first); the selection follows its run", async () => {
     await setup({}, NO_STDIN, { agent: "worker", task: "first" });
     await waitForProcs(h.procs, 1);
     expect(screen()).toMatch(/› └ \S worker s1 · first/);
-    await (h.tools.get("subagent") as ToolDefinition).execute(
-      "id2",
-      { agent: "reviewer", task: "second" },
-      NO_SIGNAL,
-      NO_UPDATES,
-      h.ctx,
-    );
-    await waitForProcs(h.procs, 2);
-    const text = screen();
-    expect(text).toMatch(/› └ \S worker s1 · first/); // still selected, now below the newer call
-    expect(text.indexOf("reviewer s2")).toBeLessThan(text.indexOf("worker s1"));
+    const dispatch = (id: string, agent: string, task: string) =>
+      (h.tools.get("subagent") as ToolDefinition).execute(id, { agent, task }, NO_SIGNAL, NO_UPDATES, h.ctx);
+    await dispatch("id2", "reviewer", "second");
+    await dispatch("id3", "worker", "third");
+    await waitForProcs(h.procs, 3);
+    let text = screen();
+    expect(text.indexOf("worker s1")).toBeLessThan(text.indexOf("reviewer s2")); // active: start order
+    expect(text.indexOf("reviewer s2")).toBeLessThan(text.indexOf("worker s3"));
     finishChild(h.procs[0], "a", EXIT_CODE_SUCCESS);
     finishChild(h.procs[1], "b", EXIT_CODE_SUCCESS);
     await settle();
+    text = screen();
+    // The third call is still active; of the two finished calls, the later-started one is listed first.
+    expect(text.indexOf("worker s3")).toBeLessThan(text.indexOf("reviewer s2"));
+    expect(text.indexOf("reviewer s2")).toBeLessThan(text.indexOf("worker s1"));
+    expect(text).toMatch(/› └ ✓ worker s1 · first/); // the selection moved with its run
+    finishChild(h.procs[2], "c", EXIT_CODE_SUCCESS);
+    await settle();
+  });
+
+  it("PgUp / PgDn move the list selection about a page", async () => {
+    await setup({ subagentConcurrency: null }, NO_STDIN, {
+      tasks: Array.from({ length: 12 }, (_, i) => ({ agent: "worker", task: `t${i}` })),
+    });
+    await waitForProcs(h.procs, 12);
+    for (const proc of h.procs) finishChild(proc, "done", EXIT_CODE_SUCCESS);
+    await settle();
+    const short = { requestRender: vi.fn(), terminal: { rows: 12, columns: WIDTH } } as unknown as TUI;
+    panel.dispose();
+    panel = new SubagentsPanel(short, mockTheme, new TranscriptView(short, NO_RENDERERS, process.cwd()), close);
+    const selected = () => panel.render(WIDTH).find((line) => line.includes("› "));
+    expect(selected()).toContain("worker s1 ");
+    panel.handleInput(PAGE_DOWN);
+    expect(selected()).not.toContain("worker s1 ");
+    expect(selected()).toContain("worker s");
+    panel.handleInput(PAGE_UP);
+    expect(selected()).toContain("worker s1 ");
   });
 
   it("a collapsed row fits the panel width instead of wrapping", async () => {
@@ -319,6 +344,7 @@ describe("subagents panel", () => {
     panel.handleInput(ENTER);
     const rows = content();
     expect(rows.at(-2)).toMatch(/↑12k ↓2\.0k · R96k · \$0\.0123 · .*00:00:0\d$/);
+    expect(rows.at(-2)).toMatch(/^\S worker s1 · 1⟳ · ↑12k/); // status icon, agent, id (no model in this harness)
     finishChild(h.procs[0], "done", EXIT_CODE_SUCCESS);
     await settle();
   });

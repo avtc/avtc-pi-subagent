@@ -162,7 +162,7 @@ export function getStatusIcon(status: string, runningIcon: string): string {
 }
 
 /** `<icon> <agent>` header part, followed by the dim run label when the progress carries one. */
-function agentName(p: AgentProgress, theme: ThemeLike, iconColor: string, icon: string): string {
+export function agentName(p: AgentProgress, theme: ThemeLike, iconColor: string, icon: string): string {
   const label = p.label ? ` ${theme.fg("dim", p.label)}` : "";
   return `${theme.fg(iconColor, icon)} ${theme.fg("toolTitle", theme.bold(p.agent))}${label}`;
 }

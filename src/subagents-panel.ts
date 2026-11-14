@@ -21,9 +21,13 @@ import {
 import { isTerminal } from "./dispatch.js";
 import { createPlaceholderResult } from "./progress-tracking.js";
 import {
+  agentName,
   CHILD_DEPTH,
   DEFAULT_DEPTH,
   DEFAULT_PARENT_PREFIX,
+  getSpinnerFrame,
+  getStatusColor,
+  getStatusIcon,
   HEADER_VISIBLE,
   multiAgentHeaderParts,
   NO_COLLAPSED_TOOL_LIMIT,
@@ -97,12 +101,15 @@ interface ListEntry {
   firstLine: number;
 }
 
-/** The listed rows in display order (newest call first), without rendering them. */
+/** The listed rows in display order, without rendering them: active calls (a run still running or
+ *  queued) first in start order, then finished calls, the most recent first. */
 function listedRows(): Array<{ call: SubagentCall; runs: SubagentRun[] }> {
-  return listCalls()
-    .reverse()
+  const rows = listCalls()
     .map((call) => ({ call, runs: runsOf(call) }))
     .filter((row) => row.runs.length > 0);
+  const active = rows.filter((row) => row.runs.some((run) => !isTerminal(run)));
+  const finished = rows.filter((row) => row.runs.every(isTerminal)).reverse();
+  return [...active, ...finished];
 }
 
 function rowKey(call: SubagentCall, run: SubagentRun): string {
@@ -125,6 +132,8 @@ export class SubagentsPanel implements Component {
   private detailScroll = 0;
   /** Body height of the last render (the page size for PgUp / PgDn). */
   private bodyRows = MIN_BODY_LINES;
+  /** List rows of the last render, with their line positions (for PgUp / PgDn in the list). */
+  private lastEntries: ListEntry[] = [];
   private following = true;
   private confirmStop: string | null = null;
   private steerInput: Input | null = null;
@@ -207,6 +216,7 @@ export class SubagentsPanel implements Component {
 
   private renderList(width: number): string[] {
     const { lines, entries } = this.listEntries(width);
+    this.lastEntries = entries;
     if (entries.length === 0) return [this.theme.fg("dim", "No subagents in this session.")];
     const height = this.bodyRows;
     const focus = (entries.find((e) => e.key === this.selectedKey) ?? entries[0]).firstLine;
@@ -255,11 +265,15 @@ export class SubagentsPanel implements Component {
   /** The run's usage so far, pinned above the detail footer (the expanded header freezes its
    *  stats while the run is running, and never shows cache reads or cost). */
   private statsLines(): string[] {
-    const result = this.view === "detail" ? this.detailRun()?.result : undefined;
-    if (!result) return [];
-    const parts: string[] = [];
+    const run = this.view === "detail" ? this.detailRun() : undefined;
+    if (!run) return [];
+    // The header scrolls away: lead with the run's status, agent, id, and model.
+    const result = displayResult(run);
+    const p = result.progress;
+    const parts = [agentName(p, this.theme, getStatusColor(p.status), getStatusIcon(p.status, getSpinnerFrame()))];
+    if (result.model) parts.push(this.theme.fg("dim", result.model));
     pushUsageParts(parts, result, runElapsedMs(result), this.theme);
-    return parts.length > 0 ? [parts.join(" · ")] : [];
+    return [parts.join(" · ")];
   }
 
   private footer(width: number): string[] {
@@ -311,6 +325,19 @@ export class SubagentsPanel implements Component {
     const current = this.selectedKey ? keys.indexOf(this.selectedKey) : 0;
     const next = Math.max(0, Math.min(keys.length - 1, (current < 0 ? 0 : current) + delta));
     this.selectedKey = keys[next];
+  }
+
+  /** Move the list selection about one page (by rendered lines) up or down. */
+  private pageSelection(direction: number): void {
+    const entries = this.lastEntries;
+    if (entries.length === 0) return;
+    const current = entries.find((e) => e.key === this.selectedKey) ?? entries[0];
+    const target = current.firstLine + direction * Math.max(1, this.bodyRows - 1);
+    const candidates =
+      direction > 0 ? entries.filter((e) => e.firstLine <= target) : entries.filter((e) => e.firstLine >= target);
+    const next = direction > 0 ? candidates.at(-1) : candidates[0];
+    this.selectedKey = (next ?? current).key;
+    if (next === current) this.moveSelection(direction);
   }
 
   /** Mouse wheel (pi's fullscreen mode reports it): scroll the detail view, move the list selection. */
@@ -382,6 +409,8 @@ export class SubagentsPanel implements Component {
     else if (matchesKey(data, "down")) this.moveSelection(1);
     else if (matchesKey(data, "home")) this.moveSelection(-listedKeys().length);
     else if (matchesKey(data, "end")) this.moveSelection(listedKeys().length);
+    else if (matchesKey(data, "pageUp")) this.pageSelection(-1);
+    else if (matchesKey(data, "pageDown")) this.pageSelection(1);
     else if (matchesKey(data, "enter")) {
       const runId = this.selectedRunId();
       if (runId) {
