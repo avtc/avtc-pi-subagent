@@ -33,6 +33,7 @@ const NO_UPDATES: Parameters<ToolDefinition["execute"]>[3] = undefined;
 const WIDTH = 120;
 const ESC = "\x1b";
 const ENTER = "\r";
+const UP = "\x1b[A";
 const DOWN = "\x1b[B";
 const PAGE_UP = "\x1b[5~";
 const PAGE_DOWN = "\x1b[6~";
@@ -321,6 +322,51 @@ describe("subagents panel", () => {
     expect(screen()).toContain("c continue · r report");
     panel.handleInput("t");
     expect(screen()).toContain("Transcript unavailable: ");
+  });
+
+  it("a call header is selectable; x twice on it stops every run still going (one report follows)", async () => {
+    await setup({}, NO_STDIN, {
+      tasks: [
+        { agent: "worker", task: "a" },
+        { agent: "worker", task: "b" },
+        { agent: "reviewer", task: "c" },
+      ],
+    });
+    await waitForProcs(h.procs, 3);
+    finishChild(h.procs[0], "done", EXIT_CODE_SUCCESS);
+    await settle();
+    h.pi.sendMessage.mockClear();
+    panel.handleInput(UP); // from the first run up to its call header
+    expect(screen()).toMatch(/› \S parallel · 1\/3/);
+    panel.handleInput(ENTER); // a header opens nothing
+    expect(screen()).toContain("enter open");
+    panel.handleInput("x");
+    expect(screen()).toContain("Press x again to stop call c1 (2 subagents)");
+    panel.handleInput(DOWN); // any other key cancels
+    expect(screen()).not.toContain("Press x again");
+    panel.handleInput(UP);
+    panel.handleInput("x");
+    panel.handleInput("x");
+    expect(getRun("s2")?.stopRequested).toBe(true);
+    expect(getRun("s3")?.stopRequested).toBe(true);
+    expect(getRun("s1")?.status).toBe("completed");
+    h.procs[1].emit("close", 1);
+    h.procs[2].emit("close", 1);
+    await settle();
+    expect(getRun("s2")?.status).toBe("stopped");
+    expect(getRun("s3")?.status).toBe("stopped");
+    expect(h.pi.sendMessage).toHaveBeenCalledTimes(1);
+    expect(h.pi.sendMessage.mock.calls[0][0].content[0].text).toContain("Subagent call c1 finished: 1/3 completed.");
+  });
+
+  it("a finished call's header offers no stop", async () => {
+    await setup({}, NO_STDIN, { agent: "worker", task: "a" });
+    await waitForProcs(h.procs, 1);
+    finishChild(h.procs[0], "done", EXIT_CODE_SUCCESS);
+    await settle();
+    panel.handleInput(UP);
+    panel.handleInput("x");
+    expect(screen()).not.toContain("Press x again");
   });
 
   it("a running run cannot be continued from the panel", async () => {

@@ -39,7 +39,9 @@ import {
 import { wasReported } from "./report.js";
 import { loadRestoredTranscript } from "./run-records.js";
 import {
+  activeRuns,
   canSteer,
+  getCall,
   getRun,
   isTerminal,
   listCalls,
@@ -100,10 +102,10 @@ function anyRunning(): boolean {
   return listRuns().some((run) => run.status === "running");
 }
 
-/** A run row of the list, keyed by call + run (a continued run is listed under each call). */
+/** A selectable row of the list: a call header (key = call id) or a run (key = call id + run id —
+ *  a continued run is listed under each call). */
 interface ListEntry {
   key: string;
-  runId: string;
   firstLine: number;
 }
 
@@ -122,10 +124,24 @@ function rowKey(call: SubagentCall, run: SubagentRun): string {
   return `${call.id}/${run.id}`;
 }
 
-/** Row keys in display order. */
-function listedKeys(): string[] {
-  return listedRows().flatMap(({ call, runs }) => runs.map((run) => rowKey(call, run)));
+/** The run a row key selects (none for a call header). */
+function runIdOf(key: string): string | undefined {
+  const slash = key.indexOf("/");
+  return slash < 0 ? undefined : key.slice(slash + 1);
 }
+
+/** Row keys in display order: each call header, then its runs. */
+function listedKeys(): string[] {
+  return listedRows().flatMap(({ call, runs }) => [call.id, ...runs.map((run) => rowKey(call, run))]);
+}
+
+/** The selected key if it is still listed, else the first run (a header opens nothing). */
+function effectiveKey(selected: string | null, keys: readonly string[]): string | undefined {
+  if (selected && keys.includes(selected)) return selected;
+  return keys.find((key) => runIdOf(key) !== undefined) ?? keys[0];
+}
+
+const plural = (n: number) => `${n} ${n === 1 ? "subagent" : "subagents"}`;
 
 export class SubagentsPanel implements Component {
   private view: "list" | "detail" = "list";
@@ -142,6 +158,8 @@ export class SubagentsPanel implements Component {
   private lastEntries: ListEntry[] = [];
   private following = true;
   private confirmStop: string | null = null;
+  /** The call whose remaining runs a second `x` on its header stops. */
+  private confirmCallStop: string | null = null;
   /** The run whose already-sent report a second `r` sends again. */
   private confirmReport: string | null = null;
   /** The open text input (steer / continue), with its submit hint. */
@@ -194,12 +212,13 @@ export class SubagentsPanel implements Component {
   private listEntries(width: number): { lines: string[]; entries: ListEntry[] } {
     const lines: string[] = [];
     const entries: ListEntry[] = [];
-    const keys = listedKeys();
-    const selected = this.selectedKey && keys.includes(this.selectedKey) ? this.selectedKey : keys[0];
+    const selected = effectiveKey(this.selectedKey, listedKeys());
     this.selectedKey = selected ?? null;
+    const marker = (key: string) => (key === selected ? this.theme.fg("accent", "› ") : "  ");
     for (const { call, runs } of listedRows()) {
       if (lines.length > 0) lines.push("");
-      lines.push(callHeader(call, runs, this.theme));
+      entries.push({ key: call.id, firstLine: lines.length });
+      lines.push(`${marker(call.id)}${callHeader(call, runs, this.theme)}`);
       runs.forEach((run, i) => {
         const rowWidth = Math.max(1, width - MARKER_COLUMNS);
         const suffix = run.status === "queued" ? this.theme.fg("dim", QUEUED_SUFFIX) : "";
@@ -214,10 +233,9 @@ export class SubagentsPanel implements Component {
         if (suffix && rendered.length > 0) rendered[0] = `${rendered[0].trimEnd()}${suffix}`;
         const shown = isTerminal(run) ? rendered.slice(0, 1) : rendered;
         const key = rowKey(call, run);
-        const marker = key === selected ? this.theme.fg("accent", "› ") : "  ";
-        entries.push({ key, runId: run.id, firstLine: lines.length });
+        entries.push({ key, firstLine: lines.length });
         shown.forEach((line, j) => {
-          lines.push(`${j === 0 ? marker : "  "}${line}`);
+          lines.push(`${j === 0 ? marker(key) : "  "}${line}`);
         });
       });
     }
@@ -306,6 +324,11 @@ export class SubagentsPanel implements Component {
     if (this.confirmReport) {
       return [t.fg("warning", `The report of ${this.confirmReport} was already sent — press r again to send it again`)];
     }
+    if (this.confirmCallStop) {
+      const call = getCall(this.confirmCallStop);
+      const count = call ? activeRuns(call).length : 0;
+      return [t.fg("warning", `Press x again to stop call ${this.confirmCallStop} (${plural(count)})`)];
+    }
     if (this.confirmStop) {
       const run = getRun(this.confirmStop);
       return [t.fg("warning", `Press x again to stop ${run?.agent ?? ""} ${this.confirmStop}`)];
@@ -330,10 +353,19 @@ export class SubagentsPanel implements Component {
     this.flash = { text, until: Date.now() + FLASH_MS };
   }
 
+  private selectedKeyNow(): string | undefined {
+    return effectiveKey(this.selectedKey, listedKeys());
+  }
+
   private selectedRunId(): string | undefined {
-    const keys = listedKeys();
-    const key = this.selectedKey && keys.includes(this.selectedKey) ? this.selectedKey : keys[0];
-    return key?.slice(key.indexOf("/") + 1);
+    const key = this.selectedKeyNow();
+    return key ? runIdOf(key) : undefined;
+  }
+
+  /** The call whose header is selected (none when a run is). */
+  private selectedCallId(): string | undefined {
+    const key = this.selectedKeyNow();
+    return key && runIdOf(key) === undefined ? key : undefined;
   }
 
   /** Move the selection by `delta` rows (clamped). */
@@ -409,6 +441,23 @@ export class SubagentsPanel implements Component {
     });
   }
 
+  /** Second `x` on the same call header stops every run of the call that is still queued or
+   *  running (as Esc does for a foreground call); any other key cancels the confirmation. */
+  private handleCallStopKey(callId: string, pendingCallStop: string | null): void {
+    const call = getCall(callId);
+    if (!call) return;
+    const active = activeRuns(call);
+    if (pendingCallStop !== callId) {
+      if (active.length > 0) this.confirmCallStop = callId;
+      return;
+    }
+    if (active.length === 0) {
+      this.note(this.theme.fg("error", `Could not stop ${callId}: finished`));
+      return;
+    }
+    for (const run of active) requestStop(run);
+  }
+
   /** Second `x` on the same run stops it; any other key cancels the confirmation. */
   private handleStopKey(runId: string | undefined): void {
     if (!runId) return;
@@ -429,14 +478,16 @@ export class SubagentsPanel implements Component {
     }
     const pendingStop = this.confirmStop;
     this.confirmStop = null;
+    const pendingCallStop = this.confirmCallStop;
+    this.confirmCallStop = null;
     const pendingReport = this.confirmReport;
     this.confirmReport = null;
-    if (this.view === "list") this.handleListInput(data, pendingStop);
+    if (this.view === "list") this.handleListInput(data, pendingStop, pendingCallStop);
     else this.handleDetailInput(data, pendingStop, pendingReport);
     this.tui.requestRender();
   }
 
-  private handleListInput(data: string, pendingStop: string | null): void {
+  private handleListInput(data: string, pendingStop: string | null, pendingCallStop: string | null): void {
     if (matchesKey(data, "escape")) {
       this.close();
       return;
@@ -455,8 +506,12 @@ export class SubagentsPanel implements Component {
         this.following = true;
       }
     } else if (matchesKey(data, "x")) {
-      this.confirmStop = pendingStop;
-      this.handleStopKey(this.selectedRunId());
+      const callId = this.selectedCallId();
+      if (callId) this.handleCallStopKey(callId, pendingCallStop);
+      else {
+        this.confirmStop = pendingStop;
+        this.handleStopKey(this.selectedRunId());
+      }
     }
   }
 
