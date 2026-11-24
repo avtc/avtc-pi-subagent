@@ -511,6 +511,34 @@ export function truncateTask(task: string, expanded: boolean): string {
   return firstNewline === -1 ? task : task.slice(0, firstNewline);
 }
 
+const SHORTEST_PREFIX = 1;
+
+// biome-ignore lint/suspicious/noControlCharactersInRegex: such characters are detected here, never emitted
+const WIDTH_NOT_GROWING_WITH_LENGTH = /[\u0000-\u001f\u007f]|\ufe0e|\ufe0f|\ufeff/;
+
+/** The longest prefix of `text` that `fits`, at least its first character — the prefix a shrink that
+ *  drops one character at a time stops at. A line's visible width grows with its length, so the
+ *  prefix is found by halving the range. Control characters (escape sequences) and variation
+ *  selectors break that rule — a half-cut escape sequence or a text-presentation selector can
+ *  measure wider than the finished text — and such text is shrunk one character at a time. */
+export function longestFittingPrefix(text: string, fits: (candidate: string) => boolean): string {
+  if (fits(text)) return text;
+  if (WIDTH_NOT_GROWING_WITH_LENGTH.test(text)) {
+    let candidate = text;
+    while (!fits(candidate) && candidate.length > SHORTEST_PREFIX) candidate = candidate.slice(0, -1);
+    return candidate;
+  }
+  // the full text does not fit: the answer is between the shortest prefix and the text minus one
+  let low = SHORTEST_PREFIX;
+  let high = text.length - 1;
+  while (low < high) {
+    const middle = Math.ceil((low + high) / 2);
+    if (fits(text.slice(0, middle))) low = middle;
+    else high = middle - 1;
+  }
+  return text.slice(0, low);
+}
+
 // ── Compact rendering (3-line per agent) ───────────────────────────────────
 
 /**
@@ -546,6 +574,59 @@ function toolEventColor(event: ToolEvent): string {
 /** Sentinel: no collapsed tool limit (show all tools) */
 export const NO_COLLAPSED_TOOL_LIMIT: number | undefined = undefined;
 
+/** Line 1 of the compact render — indicator, agent, the task shrunk to fit, model, and usage —
+ *  behind the tree `prefix`, within `termWidth` columns. */
+export function compactHeaderLine(r: SingleResult, theme: ThemeLike, prefix: string, termWidth: number): string {
+  const p = r.progress;
+  const elapsedMs = runElapsedMs(r);
+  const icon = getStatusIcon(p.status, getSpinnerFrame());
+  const iconColor = getStatusColor(p.status);
+
+  const parts: string[] = [];
+  parts.push(agentName(p, theme, iconColor, icon));
+  // Reserve spot for task — will be truncated to fit
+  const TASK_PLACEHOLDER = "\x00TASK\x00";
+  const taskIdx = r.task ? parts.length : -1;
+  if (r.task) parts.push(TASK_PLACEHOLDER);
+  if (r.model) parts.push(theme.fg("dim", r.model));
+  pushUsageParts(parts, r, elapsedMs, theme);
+
+  // Truncate task to fit: iteratively shrink until the full header line fits termWidth
+  if (taskIdx >= 0) {
+    const buildAndMeasure = (taskStr: string) => {
+      const tempParts = [...parts];
+      tempParts[taskIdx] = theme.fg("dim", taskStr);
+      return visibleWidth(prefix + tempParts.join(" · "));
+    };
+    const fullTask = truncateTask(r.task, TASK_COLLAPSED);
+    let taskText = fullTask;
+    // Remove task if even the shortest version doesn't fit
+    if (buildAndMeasure("") > termWidth) {
+      parts.splice(taskIdx, 1);
+    } else {
+      // Shrink task until the full line fits
+      taskText = longestFittingPrefix(taskText, (candidate) => buildAndMeasure(candidate) <= termWidth);
+      // Add ellipsis if we truncated (and it still fits)
+      if (taskText.length < fullTask.length) {
+        const withEllipsis = `${taskText.slice(0, -1)}…`;
+        if (buildAndMeasure(withEllipsis) <= termWidth) {
+          taskText = withEllipsis;
+        }
+      }
+      parts[taskIdx] = theme.fg("dim", taskText);
+    }
+  }
+
+  // Join parts with " · " separator, build the full line
+  // Safety: iteratively remove last part if header exceeds termWidth
+  let headerContent = parts.join(" · ");
+  while (visibleWidth(prefix + headerContent) > termWidth && parts.length > 1) {
+    parts.pop();
+    headerContent = parts.join(" · ");
+  }
+  return `${prefix}${headerContent}`;
+}
+
 export function renderCompactAgentProgress(
   r: SingleResult,
   theme: ThemeLike,
@@ -557,7 +638,6 @@ export function renderCompactAgentProgress(
   const container = new Container();
   const termWidth = maxWidth;
   const p = r.progress;
-  const elapsedMs = runElapsedMs(r);
 
   // Build tree-line prefix for this depth level
   const branch = depth === 0 ? "" : isLastChild ? "└ " : "├ ";
@@ -583,55 +663,7 @@ export function renderCompactAgentProgress(
   const msgPrefix = `${fullChildPrefix}${msgBranch}`;
 
   // === LINE 1: Header ===
-  const icon = getStatusIcon(p.status, getSpinnerFrame());
-  const iconColor = getStatusColor(p.status);
-
-  const parts: string[] = [];
-  parts.push(agentName(p, theme, iconColor, icon));
-  // Reserve spot for task — will be truncated to fit
-  const TASK_PLACEHOLDER = "\x00TASK\x00";
-  const taskIdx = r.task ? parts.length : -1;
-  if (r.task) parts.push(TASK_PLACEHOLDER);
-  if (r.model) parts.push(theme.fg("dim", r.model));
-  pushUsageParts(parts, r, elapsedMs, theme);
-
-  // Truncate task to fit: iteratively shrink until the full header line fits termWidth
-  if (taskIdx >= 0) {
-    const _prefixW = visibleWidth(prefix);
-    const buildAndMeasure = (taskStr: string) => {
-      const tempParts = [...parts];
-      tempParts[taskIdx] = theme.fg("dim", taskStr);
-      return visibleWidth(prefix + tempParts.join(" · "));
-    };
-    let taskText = truncateTask(r.task, TASK_COLLAPSED);
-    // Remove task if even the shortest version doesn't fit
-    if (buildAndMeasure("") > termWidth) {
-      parts.splice(taskIdx, 1);
-    } else {
-      // Shrink task until the full line fits
-      while (buildAndMeasure(taskText) > termWidth && taskText.length > 1) {
-        taskText = taskText.slice(0, -1);
-      }
-      // Add ellipsis if we truncated (and it still fits)
-      if (taskText.length < truncateTask(r.task, TASK_COLLAPSED).length) {
-        const withEllipsis = `${taskText.slice(0, -1)}…`;
-        if (buildAndMeasure(withEllipsis) <= termWidth) {
-          taskText = withEllipsis;
-        }
-      }
-      parts[taskIdx] = theme.fg("dim", taskText);
-    }
-  }
-
-  // Join parts with " · " separator, build the full line
-  // Safety: iteratively remove last part if header exceeds termWidth
-  let headerContent = parts.join(" · ");
-  while (visibleWidth(prefix + headerContent) > termWidth && parts.length > 1) {
-    parts.pop();
-    headerContent = parts.join(" · ");
-  }
-  const headerLine = `${prefix}${headerContent}`;
-  container.addChild(new Text(headerLine, 0, 0));
+  container.addChild(new Text(compactHeaderLine(r, theme, prefix, termWidth), 0, 0));
 
   // === LINE 2: Last tool call ===
   // When nested children are rendered separately (LINE 3), don't recurse into them

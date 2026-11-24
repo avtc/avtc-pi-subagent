@@ -11,6 +11,7 @@ import {
   type Component,
   Input,
   matchesKey,
+  Text,
   type TUI,
   type TuiMouseEvent,
   type TuiMouseEventResult,
@@ -23,6 +24,7 @@ import { createPlaceholderResult } from "./progress-tracking.js";
 import {
   agentName,
   CHILD_DEPTH,
+  compactHeaderLine,
   DEFAULT_DEPTH,
   DEFAULT_PARENT_PREFIX,
   getSpinnerFrame,
@@ -80,7 +82,7 @@ function progressStatus(status: RunStatus): AgentProgress["status"] {
 
 /** A run as the renderers expect it: its live result (or a placeholder before it starts), with
  *  the registry status for not-yet-started / skipped runs and the run id as the display label. */
-function displayResult(run: SubagentRun): SingleResult {
+export function displayResult(run: SubagentRun): SingleResult {
   const base =
     run.result ?? createPlaceholderResult({ agent: run.agent, task: run.task, model: run.model, exitCode: -1 });
   // A started child that has not streamed anything yet still renders as running.
@@ -132,6 +134,26 @@ function runIdOf(key: string): string | undefined {
   return slash < 0 ? undefined : key.slice(slash + 1);
 }
 
+const NO_PADDING = 0;
+const LAST_ROW_BRANCH = "└ ";
+const OTHER_ROW_BRANCH = "├ ";
+
+/** The one line a finished run shows in the list: the header of its compact render, exactly as the
+ *  whole render draws it (its tool and message lines are not needed for a run that is done). */
+export function finishedRunLine(run: SubagentRun, theme: ThemeLike, isLast: boolean, width: number): string {
+  const header = compactHeaderLine(displayResult(run), theme, isLast ? LAST_ROW_BRANCH : OTHER_ROW_BRANCH, width);
+  return new Text(header, NO_PADDING, NO_PADDING).render(width)[0] ?? "";
+}
+
+/** A finished run's line and what it was computed from. */
+interface FinishedLine {
+  result: SingleResult | undefined;
+  status: RunStatus;
+  isLast: boolean;
+  width: number;
+  line: string;
+}
+
 /** Row keys in display order: each call header, then its runs. */
 function listedKeys(): string[] {
   return listedRows().flatMap(({ call, runs }) => [call.id, ...runs.map((run) => rowKey(call, run))]);
@@ -167,6 +189,9 @@ export class SubagentsPanel implements Component {
   /** The open text input (steer / continue), with its submit hint. */
   private steerInput: Input | null = null;
   private flash: { text: string; until: number } | null = null;
+  /** The lines of finished runs whose elapsed time is final, kept between frames until the registry,
+   *  the width, or the run's place in its call changes. */
+  private readonly finishedLines = new Map<string, FinishedLine>();
   private readonly timer: ReturnType<typeof setInterval>;
   private readonly unsubscribe: () => void;
 
@@ -181,12 +206,16 @@ export class SubagentsPanel implements Component {
       if (anyRunning() || this.flash) this.tui.requestRender();
     }, REFRESH_MS);
     this.timer.unref?.();
-    this.unsubscribe = onRegistryChange(() => this.tui.requestRender());
+    this.unsubscribe = onRegistryChange(() => {
+      this.finishedLines.clear();
+      this.tui.requestRender();
+    });
   }
 
   dispose(): void {
     clearInterval(this.timer);
     this.unsubscribe();
+    this.finishedLines.clear();
   }
 
   invalidate(): void {}
@@ -222,19 +251,24 @@ export class SubagentsPanel implements Component {
       entries.push({ key: call.id, firstLine: lines.length });
       lines.push(`${marker(call.id)}${callHeader(call, runs, this.theme)}`);
       runs.forEach((run, i) => {
+        const isLast = i === runs.length - 1;
         const rowWidth = Math.max(1, width - MARKER_COLUMNS);
-        const suffix = run.status === "queued" ? this.theme.fg("dim", QUEUED_SUFFIX) : "";
-        const rendered = renderCompactAgentProgress(
-          displayResult(run),
-          this.theme,
-          CHILD_DEPTH,
-          i === runs.length - 1,
-          DEFAULT_PARENT_PREFIX,
-          Math.max(1, rowWidth - visibleWidth(suffix)),
-        ).render(rowWidth);
-        if (suffix && rendered.length > 0) rendered[0] = `${rendered[0].trimEnd()}${suffix}`;
-        const shown = isTerminal(run) ? rendered.slice(0, 1) : rendered;
         const key = rowKey(call, run);
+        let shown: string[];
+        if (isTerminal(run)) {
+          shown = [this.finishedLine(run, isLast, rowWidth)];
+        } else {
+          const suffix = run.status === "queued" ? this.theme.fg("dim", QUEUED_SUFFIX) : "";
+          shown = renderCompactAgentProgress(
+            displayResult(run),
+            this.theme,
+            CHILD_DEPTH,
+            isLast,
+            DEFAULT_PARENT_PREFIX,
+            Math.max(1, rowWidth - visibleWidth(suffix)),
+          ).render(rowWidth);
+          if (suffix && shown.length > 0) shown[0] = `${shown[0].trimEnd()}${suffix}`;
+        }
         entries.push({ key, firstLine: lines.length });
         shown.forEach((line, j) => {
           lines.push(`${j === 0 ? marker(key) : "  "}${line}`);
@@ -242,6 +276,26 @@ export class SubagentsPanel implements Component {
       });
     }
     return { lines, entries };
+  }
+
+  /** A finished run's line, computed again only when something it shows has changed. A run whose
+   *  result has no end time still shows a moving elapsed time, so it is never kept. */
+  private finishedLine(run: SubagentRun, isLast: boolean, width: number): string {
+    const kept = this.finishedLines.get(run.id);
+    if (
+      kept &&
+      kept.result === run.result &&
+      kept.status === run.status &&
+      kept.isLast === isLast &&
+      kept.width === width
+    ) {
+      return kept.line;
+    }
+    const line = finishedRunLine(run, this.theme, isLast, width);
+    if (run.result?.endTime !== undefined) {
+      this.finishedLines.set(run.id, { result: run.result, status: run.status, isLast, width, line });
+    }
+    return line;
   }
 
   private renderList(width: number): string[] {
