@@ -96,6 +96,7 @@ import {
   resolveContextWindow,
   sanitizeMarkdownPreview,
 } from "./progress-tracking.js";
+import { terminateRegexWorker } from "./regex-runner.js";
 import {
   extractLastMessageLine,
   extractToolArgsPreview,
@@ -997,6 +998,8 @@ export default function subagentExtension(pi: ExtensionAPI): void {
       // the session's subagent work — a later report would land in another session.
       if ((event as { reason?: string } | undefined)?.reason !== "reload") abandonSession();
       unbindReportSink();
+      // reclaim the regex worker's thread; an in-flight list query resolves with a stop message
+      terminateRegexWorker();
       activityWidget?.dispose();
       activityWidget = null;
       watchdog?.stop();

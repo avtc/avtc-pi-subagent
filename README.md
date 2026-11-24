@@ -53,7 +53,7 @@ Controls how subagent child processes run. Set via the `/subagent:settings` **Sp
 
 With **Background subagents** on (the default), every subagent call from the main session runs in the background: the tool immediately returns the call id and each subagent's id, model, and session file, and the agent keeps working. When all subagents of a call are done, one report for that call arrives as a follow-up message and starts a turn if the agent is idle. The report carries each subagent's final answer; a stopped or failed subagent reports its status, the failure reason, and its session file.
 
-- `subagent_control` lets the agent `list` its subagents, `steer` a running one (RPC spawn mode), `stop` a subagent or a whole call, and `continue` a subagent — a running one receives a follow-up message, a finished or stopped one resumes its session.
+- `subagent_control` lets the agent `list` its subagents (all, or those matching a regex `query`), `steer` a running one (RPC spawn mode), `stop` a subagent or a whole call, and `continue` a subagent — a running one receives a follow-up message, a finished or stopped one resumes its session.
 - `alt+a` or `/subagents` opens the subagents panel: running calls first, then finished ones (latest first); a detail view with the live progress or the full transcript (`t`), steering (`s`), stopping a subagent — or, on a call's header, the whole call (`x` twice), continuing a finished or stopped subagent (`c` — its report joins the chat without starting the agent's turn), and forwarding its last message to the agent (`r`).
 - A widget above the editor shows how many subagents are running, queued, and finished; it stays (dim) while the session has subagents, as a reminder of `alt+a`.
 - Background subagents keep running across `/reload`; `/new`, `/resume`, fork, and quitting pi stop them. A resumed session lists its earlier subagents again, so they can still be inspected, continued, and forwarded.
@@ -74,7 +74,7 @@ Building an extension that integrates with subagents (model resolvers, prompt tr
 | Tool | Description |
 |---|---|
 | `subagent` | Delegate a task to a specialized agent (single / parallel / chain modes) |
-| `subagent_control` | List, steer, stop, or continue the session's subagents (main session only) |
+| `subagent_control` | List or search, steer, stop, or continue the session's subagents (main session only) |
 
 ## Commands
 

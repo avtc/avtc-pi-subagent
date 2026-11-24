@@ -6,6 +6,7 @@ import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { afterEach, beforeEach, describe, expect, it, type vi } from "vitest";
 import { _resetAllTestHooks } from "../src/extension.js";
 import { getCall, getRun } from "../src/run-registry.js";
+import { QUERY_MAX_CHARS } from "../src/run-search.js";
 import type { SubagentSettings } from "../src/schema.js";
 import {
   assistantEnd,
@@ -23,6 +24,11 @@ const WITH_STDIN = true;
 const NO_STDIN = false;
 const NO_SIGNAL: AbortSignal | undefined = undefined;
 const NO_UPDATES: Parameters<ToolDefinition["execute"]>[3] = undefined;
+const QUERY_PROP = "query";
+const DURATION = " · 00:00:0";
+/** Lists taken moments apart may differ in a run's elapsed time only. */
+const withoutDuration = (text: string): string => text.replace(/ · \d\d:\d\d:\d\d(?= · call)/g, DURATION);
+const sessionFile = (id: string): string => getRun(id)?.sessionFile ?? "(no session file)";
 
 type ToolResult = Awaited<ReturnType<ToolDefinition["execute"]>>;
 const textOf = (result: ToolResult) => (result.content[0] as { text: string }).text;
@@ -75,6 +81,74 @@ describe("subagent_control", () => {
         /^Subagents in this session:\n- s1 worker · running · zai\/glm-5 · \d\d:\d\d:\d\d · call c1 · session: /,
       );
       expect(text.endsWith(`session: ${session}`)).toBe(true);
+    });
+
+    it("an empty query lists every run, exactly like no query", async () => {
+      setup({}, NO_STDIN);
+      await dispatch({ agent: "worker", task: "a" });
+      await waitForProcs(h.procs, 1);
+      const text = textOf(await ctl({ action: "list", query: "" }));
+      expect(text.split("\n")[1]).toMatch(/^- s1 worker · running · zai\/glm-5 · \d\d:\d\d:\d\d · /);
+      expect(withoutDuration(text)).toBe(withoutDuration(textOf(await ctl({ action: "list" }))));
+    });
+
+    it("lists only the runs a regex query matches, under a header naming it", async () => {
+      setup({}, NO_STDIN);
+      await dispatch({ agent: "worker", task: "Review the auth flow" });
+      await dispatch({ agent: "reviewer", task: "Check the docs" });
+      await waitForProcs(h.procs, 2);
+
+      const byTask = textOf(await ctl({ action: "list", query: "auth" }));
+      expect(byTask.split("\n")).toHaveLength(2);
+      expect(byTask.split("\n")[0]).toBe("Subagents in this session matching /auth/ (1 of 2):");
+      expect(byTask.split("\n")[1]).toMatch(
+        /^- s1 worker · running · zai\/glm-5 · \d\d:\d\d:\d\d · call c1 · session: /,
+      );
+      expect(byTask.endsWith(`session: ${sessionFile("s1")}`)).toBe(true);
+
+      const agentQuery = "^reviewer$";
+      const byAgent = textOf(await ctl({ action: "list", query: agentQuery }));
+      expect(byAgent.split("\n")).toHaveLength(2);
+      expect(byAgent.split("\n")[0]).toBe(`Subagents in this session matching /${agentQuery}/ (1 of 2):`);
+      expect(byAgent.split("\n")[1]).toMatch(
+        /^- s2 reviewer · running · \(pi default\) · \d\d:\d\d:\d\d · call c2 · session: /,
+      );
+
+      const both = textOf(await ctl({ action: "list", query: "running" }));
+      expect(both.split("\n")[0]).toBe("Subagents in this session matching /running/ (2 of 2):");
+      expect(both.split("\n")).toHaveLength(3);
+    });
+
+    it("reports when nothing matches", async () => {
+      setup({}, NO_STDIN);
+      await dispatch({ agent: "worker", task: "a" });
+      const result = await ctl({ action: "list", query: "zzz" });
+      expect(textOf(result)).toBe("No subagents in this session match /zzz/.");
+      expect(result.isError).toBeUndefined();
+    });
+
+    it("an empty session reads the same with a query", async () => {
+      setup({}, NO_STDIN);
+      expect(textOf(await ctl({ action: "list", query: "x" }))).toBe("No subagents in this session.");
+    });
+
+    it("rejects a query that cannot run, as an error naming the reason", async () => {
+      setup({}, NO_STDIN);
+      await dispatch({ agent: "worker", task: "a" });
+
+      const invalid = await ctl({ action: "list", query: "(" });
+      expect(invalid.isError).toBe(true);
+      expect(textOf(invalid)).toMatch(/^Invalid regex "\(": .+\. Retry with a fixed pattern\.$/);
+
+      const unsafe = await ctl({ action: "list", query: "(a+)+" });
+      expect(unsafe.isError).toBe(true);
+      expect(textOf(unsafe)).toBe(
+        'Regex "(a+)+" may backtrack catastrophically (nested/overlapping quantifiers). Rewrite it without overlapping repetition.',
+      );
+
+      const tooLong = await ctl({ action: "list", query: "a".repeat(QUERY_MAX_CHARS + 1) });
+      expect(tooLong.isError).toBe(true);
+      expect(textOf(tooLong)).toBe("Query too long (max 500 chars). Use a shorter regex.");
     });
   });
 
@@ -354,11 +428,26 @@ describe("subagent_control", () => {
     }
   });
 
+  it("the schema offers an optional regex query for list, before the model field", () => {
+    setup({}, NO_STDIN);
+    const props = (control.parameters as { properties: Record<string, { description?: string }> }).properties;
+    expect(Object.keys(props)).toEqual(["action", "id", "message", QUERY_PROP, "model"]);
+    expect(props[QUERY_PROP].description).toBe(
+      "Regex (JS) for list: only the subagents whose id, agent, task, status, model, call id, session file, or last message match. A pattern that runs too long is stopped; the matches found so far are listed with a note to narrow the query.",
+    );
+    expect(control.description).toContain(
+      "list — every subagent with id, status, model, and session file, or only those matching a regex query;",
+    );
+  });
+
   it("model override off: the control schema has no model field", () => {
     setup({ modelOverride: "off" }, NO_STDIN);
     const tool = h.tools.get("subagent_control") as ToolDefinition;
-    const props = (tool.parameters as { properties: Record<string, unknown> }).properties;
-    expect(Object.keys(props)).toEqual(["action", "id", "message"]);
+    const props = (tool.parameters as { properties: Record<string, { description?: string }> }).properties;
+    expect(Object.keys(props)).toEqual(["action", "id", "message", QUERY_PROP]);
+    expect(props[QUERY_PROP].description).toBe(
+      "Regex (JS) for list: only the subagents whose id, agent, task, status, model, call id, session file, or last message match. A pattern that runs too long is stopped; the matches found so far are listed with a note to narrow the query.",
+    );
   });
 
   it("the subagent description points at subagent_control in the root session", () => {

@@ -4,6 +4,7 @@
 import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { _resetAllTestHooks } from "../src/extension.js";
+import { runRegexTests } from "../src/regex-runner.js";
 import { getCall, getRun } from "../src/run-registry.js";
 import {
   createDispatchHarness,
@@ -19,6 +20,11 @@ const NO_STDIN = false;
 const NO_SIGNAL: AbortSignal | undefined = undefined;
 const NO_UPDATES: Parameters<ToolDefinition["execute"]>[3] = undefined;
 const AGENTS = [{ name: "worker" }];
+/** Long enough that only the shutdown (not the timer) can end the in-flight search. */
+const SEARCH_TIMEOUT_MS = 30_000;
+const SLOW_INPUT = `${"a".repeat(2000)}!`;
+const CATASTROPHIC = /(a+)+$/;
+const WORKER_SHUTDOWN_MESSAGE = "Regex search was stopped (the session shut down). Re-run the query after reload.";
 
 const settle = async () => {
   for (let i = 0; i < 20; i++) await new Promise((r) => setTimeout(r, 1));
@@ -92,5 +98,13 @@ describe("background runs across session lifecycle", () => {
     await dispatch(next, "b");
     expect(getCall("c1")).toBeDefined(); // the next session's ids start over
     expect(getRun("s1")?.task).toBe("b");
+  });
+
+  it.each(["reload", "quit"])("session shutdown (%s) ends an in-flight regex search", async (reason) => {
+    const inFlight = runRegexTests(CATASTROPHIC, [SLOW_INPUT], SEARCH_TIMEOUT_MS);
+    shutdown(h, reason);
+    const res = await inFlight;
+    expect("error" in res).toBe(true);
+    if ("error" in res) expect(res.error).toBe(WORKER_SHUTDOWN_MESSAGE);
   });
 });

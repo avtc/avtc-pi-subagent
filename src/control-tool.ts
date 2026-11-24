@@ -10,11 +10,9 @@
 import { StringEnum } from "@earendil-works/pi-ai";
 import { Type } from "@earendil-works/pi-ai/compat";
 import type { ExtensionContext, ToolDefinition } from "@earendil-works/pi-coding-agent";
-import { Container, Text } from "@earendil-works/pi-tui";
+import { renderControlCall, renderControlResult } from "./control-render.js";
 import { type DispatchEnv, planContinue, runCall, startBackgroundCall } from "./dispatch.js";
-import { formatDuration } from "./rendering.js";
 import { buildStartedText, describeModel, reportCall } from "./report.js";
-import { renderBackgroundStart } from "./report-render.js";
 import { type CallRecord, callRecord } from "./run-records.js";
 import {
   activeRuns,
@@ -28,10 +26,11 @@ import {
   type SubagentRun,
   steerRun,
 } from "./run-registry.js";
+import { compileQuery, formatSearchList, listLine, SEARCH_TIMEOUT_MS, searchRuns } from "./run-search.js";
 import type { BackgroundStartDetails, SubagentDetails, ThemeLike } from "./types.js";
 
 const CONTROL_DESCRIPTION =
-  "Manage subagents of this session. Actions: list — every subagent with id, status, model, and session file; steer — send a message to a running subagent, applied at its next turn boundary (RPC spawn mode only); stop — stop a running or queued subagent (subagent id) or all subagents of a call (call id); continue — send a new message to a subagent: a running one handles it after its current turn, a finished or stopped one resumes its session.";
+  "Manage subagents of this session. Actions: list — every subagent with id, status, model, and session file, or only those matching a regex query; steer — send a message to a running subagent, applied at its next turn boundary (RPC spawn mode only); stop — stop a running or queued subagent (subagent id) or all subagents of a call (call id); continue — send a new message to a subagent: a running one handles it after its current turn, a finished or stopped one resumes its session.";
 
 const ACTIONS = ["list", "steer", "stop", "continue"] as const;
 type ControlAction = (typeof ACTIONS)[number];
@@ -39,11 +38,18 @@ type ControlAction = (typeof ACTIONS)[number];
 const ACTION_PARAM = StringEnum(ACTIONS, { description: "What to do: list, steer, stop, or continue." });
 const ID_PARAM = Type.Optional(Type.String({ description: "Subagent id (steer, stop, continue) or call id (stop)." }));
 const MESSAGE_PARAM = Type.Optional(Type.String({ description: "Message for the subagent (steer, continue)." }));
+const QUERY_PARAM = Type.Optional(
+  Type.String({
+    description:
+      "Regex (JS) for list: only the subagents whose id, agent, task, status, model, call id, session file, or last message match. A pattern that runs too long is stopped; the matches found so far are listed with a note to narrow the query.",
+  }),
+);
 
 const ControlParams = Type.Object({
   action: ACTION_PARAM,
   id: ID_PARAM,
   message: MESSAGE_PARAM,
+  query: QUERY_PARAM,
   model: Type.Optional(
     Type.String({
       description:
@@ -53,7 +59,12 @@ const ControlParams = Type.Object({
 });
 
 /** The schema without `model` — registered while the agent model override is off. */
-const ControlParamsNoModel = Type.Object({ action: ACTION_PARAM, id: ID_PARAM, message: MESSAGE_PARAM });
+const ControlParamsNoModel = Type.Object({
+  action: ACTION_PARAM,
+  id: ID_PARAM,
+  message: MESSAGE_PARAM,
+  query: QUERY_PARAM,
+});
 
 /** The parameter schema to register (the no-model schema is a strict subset of the full one). */
 export function controlParamsFor(withModel: boolean): typeof ControlParams {
@@ -68,7 +79,7 @@ export interface ControlToolDeps {
 }
 
 /** Result details: the started call for a background continue (rendered like a subagent call). */
-interface ControlDetails {
+export interface ControlDetails {
   background?: BackgroundStartDetails;
   results?: SubagentDetails["results"];
   /** The record of the call this action started or finished (lists it again after a resume). */
@@ -91,21 +102,16 @@ function notRunning(run: SubagentRun): ControlResult {
   return fail(`Subagent ${run.id} is not running (status: ${run.status}).`);
 }
 
-function listLine(run: SubagentRun): string {
-  const parts = [`${run.id} ${run.agent}`, run.status, run.result?.model ?? run.model ?? "(pi default)"];
-  const start = run.result?.startTime;
-  if (run.started && start !== undefined) {
-    const end = run.status === "running" ? Date.now() : (run.result?.endTime ?? Date.now());
-    parts.push(formatDuration(end - start));
-  }
-  parts.push(`call ${run.callId}`, `session: ${run.sessionFile}`);
-  return `- ${parts.join(" · ")}`;
-}
-
-function list(): ControlResult {
+/** The list: every run, or only those matching a regex query. */
+async function list(query: string | undefined): Promise<ControlResult> {
   const runs = listRuns();
   if (runs.length === 0) return ok("No subagents in this session.", NO_DETAILS);
-  return ok(["Subagents in this session:", ...runs.map(listLine)].join("\n"), NO_DETAILS);
+  if (!query) return ok(["Subagents in this session:", ...runs.map(listLine)].join("\n"), NO_DETAILS);
+  const compiled = compileQuery(query);
+  if ("error" in compiled) return fail(compiled.error);
+  const found = await searchRuns(runs, compiled.regex, SEARCH_TIMEOUT_MS);
+  if ("error" in found) return fail(found.error);
+  return ok(formatSearchList(query, runs, found), NO_DETAILS);
 }
 
 /** Look up the run an action targets, reporting a call id or an unknown id. */
@@ -216,7 +222,7 @@ export function createControlTool(deps: ControlToolDeps): ToolDefinition<typeof 
 
     async execute(_toolCallId, params, signal, _onUpdate, ctx) {
       const action: ControlAction = params.action;
-      if (action === "list") return list();
+      if (action === "list") return list(params.query);
       if (!params.id) return fail(`Missing id for action ${action}.`);
       if (action === "stop") return stop(params.id);
       if (!params.message) return fail(`Missing message for action ${action}.`);
@@ -226,13 +232,12 @@ export function createControlTool(deps: ControlToolDeps): ToolDefinition<typeof 
       return continueRun(run, params.message, params.model, signal, ctx, deps);
     },
 
-    renderResult(result, _options, theme) {
-      const details = result.details as ControlDetails | undefined;
-      if (details?.background) return renderBackgroundStart(details.background, theme as ThemeLike);
-      const container = new Container();
-      const text = (result.content as Array<{ type: string; text?: string }>).find((p) => p.type === "text")?.text;
-      container.addChild(new Text(text ?? "", 0, 0));
-      return container;
+    renderCall(args, theme, context) {
+      return renderControlCall(args, theme as ThemeLike, context.expanded);
+    },
+
+    renderResult(result, options, theme) {
+      return renderControlResult(result, options.expanded, theme as ThemeLike);
     },
   };
 }
