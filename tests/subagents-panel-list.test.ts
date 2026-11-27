@@ -80,7 +80,7 @@ function seedRun(status: RunStatus, endTime: number | undefined, task: string): 
 }
 
 /** The whole compact render of `run`, as the list used to draw every finished run. */
-function fullRender(run: SubagentRun, theme: ThemeLike, isLast: boolean, width: number): string[] {
+function fullRender(run: SubagentRun, theme: ThemeLike, isLast: boolean, width: number): readonly string[] {
   return renderCompactAgentProgress(
     displayResult(run),
     theme,

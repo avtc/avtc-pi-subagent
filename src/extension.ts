@@ -15,7 +15,6 @@ import { randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import { homedir } from "node:os";
 import * as path from "node:path";
-import { Type } from "@earendil-works/pi-ai/compat";
 import {
   createBashToolDefinition,
   createEditToolDefinition,
@@ -30,6 +29,7 @@ import {
   type ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
 import { Container, Text } from "@earendil-works/pi-tui";
+import { Type } from "typebox";
 import { ActivityWidget, PANEL_SHORTCUT, type WidgetUi } from "./activity-widget.js";
 import type { AgentConfig, AgentDiscoveryResult } from "./agents.js";
 import {

@@ -8,8 +8,8 @@
  */
 
 import { StringEnum } from "@earendil-works/pi-ai";
-import { Type } from "@earendil-works/pi-ai/compat";
 import type { ExtensionContext, ToolDefinition } from "@earendil-works/pi-coding-agent";
+import { type TUnsafe, Type } from "typebox";
 import { renderControlCall, renderControlResult } from "./control-render.js";
 import { type DispatchEnv, planContinue, runCall, startBackgroundCall } from "./dispatch.js";
 import { buildStartedText, describeModel, reportCall } from "./report.js";
@@ -35,7 +35,14 @@ const CONTROL_DESCRIPTION =
 const ACTIONS = ["list", "steer", "stop", "continue"] as const;
 type ControlAction = (typeof ACTIONS)[number];
 
-const ACTION_PARAM = StringEnum(ACTIONS, { description: "What to do: list, steer, stop, or continue." });
+/** `StringEnum`'s schema (`{ type: "string", enum: [...] }`, kept as it is at run time) carrying the
+ *  enum's type, which a tool's parameters are typed from. The schema's own type does not name the
+ *  enum's members to the type check, so the type is stated here. */
+function stringEnumParam<T extends readonly string[]>(values: T, description: string): TUnsafe<T[number]> {
+  return StringEnum(values, { description }) as unknown as TUnsafe<T[number]>;
+}
+
+const ACTION_PARAM = stringEnumParam(ACTIONS, "What to do: list, steer, stop, or continue.");
 const ID_PARAM = Type.Optional(Type.String({ description: "Subagent id (steer, stop, continue) or call id (stop)." }));
 const MESSAGE_PARAM = Type.Optional(Type.String({ description: "Message for the subagent (steer, continue)." }));
 const QUERY_PARAM = Type.Optional(

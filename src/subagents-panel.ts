@@ -254,12 +254,12 @@ export class SubagentsPanel implements Component {
         const isLast = i === runs.length - 1;
         const rowWidth = Math.max(1, width - MARKER_COLUMNS);
         const key = rowKey(call, run);
-        let shown: string[];
+        let shown: readonly string[];
         if (isTerminal(run)) {
           shown = [this.finishedLine(run, isLast, rowWidth)];
         } else {
           const suffix = run.status === "queued" ? this.theme.fg("dim", QUEUED_SUFFIX) : "";
-          shown = renderCompactAgentProgress(
+          const rendered = renderCompactAgentProgress(
             displayResult(run),
             this.theme,
             CHILD_DEPTH,
@@ -267,7 +267,13 @@ export class SubagentsPanel implements Component {
             DEFAULT_PARENT_PREFIX,
             Math.max(1, rowWidth - visibleWidth(suffix)),
           ).render(rowWidth);
-          if (suffix && shown.length > 0) shown[0] = `${shown[0].trimEnd()}${suffix}`;
+          shown = rendered;
+          // A component may hand out the same array on every render, so the suffix goes on a new
+          // first line of a copied list, never into the rendered lines themselves.
+          if (suffix && rendered.length > 0) {
+            const first = `${rendered[0].trimEnd()}${suffix}`;
+            shown = [first, ...rendered.slice(1)];
+          }
         }
         entries.push({ key, firstLine: lines.length });
         shown.forEach((line, j) => {
