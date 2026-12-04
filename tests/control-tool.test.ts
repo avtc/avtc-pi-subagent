@@ -435,6 +435,7 @@ describe("subagent_control", () => {
     expect(props[QUERY_PROP].description).toBe(
       "Regex (JS) for list: only the subagents whose id, agent, task, status, model, call id, session file, or last message match. A pattern that runs too long is stopped; the matches found so far are listed with a note to narrow the query.",
     );
+    expect(props.model.description).toBe("Optional model override for subagent over the user's configuration.");
     expect(control.description).toContain(
       "list — every subagent with id, status, model, and session file, or only those matching a regex query;",
     );

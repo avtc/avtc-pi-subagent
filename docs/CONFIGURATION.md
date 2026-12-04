@@ -180,7 +180,7 @@ When **Agent model override** is not `Off`, the calling agent may pass `model` f
 2. pi's `enabledModels` (the `/scoped-models` set).
 3. Otherwise any model with configured auth.
 
-The list is shown in the tool description and refreshed at session start and after compaction. A requested model outside the list, or an unknown one, is not an error: the subagent runs with the model it would have used without the request, and the result names the model actually used and why the request was ignored.
+The tool description tells the agent to pass `model` only when the user asks for a specific model or has allowed it to choose; it also lists the models and is refreshed at session start and after compaction. A requested model outside the list, or an unknown one, is not an error: the subagent runs with the model it would have used without the request, and the result names the model actually used and why the request was ignored.
 
 ```json
 { "avtc-pi-subagent": { "agent-selectable-models": ["zai-proxy/*", "local-server/hy3"] } }

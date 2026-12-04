@@ -20,6 +20,12 @@ describe("subagent settings schema", () => {
     expect(presets.map((p) => (Array.isArray(p) ? p[1] : p))).toEqual(["off", "config-first", "agent-first"]);
   });
 
+  it("modelOverride says where the models the agent may choose come from", () => {
+    expect(setting("modelOverride").description).toBe(
+      "Whether the calling agent may choose a subagent's model. Off ignores the agent's choice; User config first lets subagent-models win over the agent; Agent first lets the agent's choice win over everything. The models it may choose come from agent-selectable-models in settings.json; without that key, pi's scoped models apply.",
+    );
+  });
+
   it("backgroundSubagents is a boolean defaulting to on", () => {
     const s = setting("backgroundSubagents");
     expect(s.type).toBe("boolean");

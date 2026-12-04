@@ -114,7 +114,7 @@ export const SUBAGENT_SCHEMA: SettingsSchema = {
       id: "modelOverride",
       label: "Agent model override",
       description:
-        "Whether the calling agent may choose a subagent's model. Off ignores the agent's choice; User config first lets subagent-models win over the agent; Agent first lets the agent's choice win over everything.",
+        "Whether the calling agent may choose a subagent's model. Off ignores the agent's choice; User config first lets subagent-models win over the agent; Agent first lets the agent's choice win over everything. The models it may choose come from agent-selectable-models in settings.json; without that key, pi's scoped models apply.",
       type: "string",
       defaultValue: "agent-first",
       presets: [

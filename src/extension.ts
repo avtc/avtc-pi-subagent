@@ -173,6 +173,10 @@ const REJECTED_PREFIX = "Call rejected, nothing started: ";
 /** buildDescription flag before the first refresh point (settings / root-ness known at session start). */
 const NOT_ANNOUNCING_BACKGROUND = false;
 
+/** buildDescription flag at factory time: the full schema (with the `model` field) is registered
+ *  before the settings are read, so the rule for the field is announced from the start. */
+const ANNOUNCING_MODEL_FIELD = true;
+
 /** Whether this process is the root (interactive) session rather than a subagent child. */
 function isRootSession(): boolean {
   return !process.env.PI_SUBAGENT_CHILD_AGENT;
@@ -259,10 +263,15 @@ export { _resetFs, _setFs, _setSpawn };
 
 // ── Tool parameter schema ──────────────────────────────────────────────────
 
-const CALL_MODEL_DESCRIPTION =
-  "Optional model as provider/id for every subagent in this call. Used only if allowed; otherwise the default model is used. The result shows the model actually used.";
+const CALL_MODEL_DESCRIPTION = "Optional model override for subagent over the user's configuration.";
 
-const ITEM_MODEL_DESCRIPTION = "Optional model as provider/id for this subagent; overrides the call-level model.";
+const ITEM_MODEL_DESCRIPTION =
+  "Optional model override for subagent over the user's configuration; overrides the call-level model.";
+
+/** The rule for the `model` field in the tool description: the agent passes a model only on the
+ *  user's request or with the user's explicit permission. */
+const MODEL_RULE_DESCRIPTION =
+  "Each subagent gets its model from the user's configuration. Pass `model` only when the user explicitly asks to use a specific model for a task or has explicitly allowed you to choose on your own.";
 
 const TASK_ITEM_FIELDS = {
   agent: Type.String({ description: "Name of the agent to invoke" }),
@@ -497,6 +506,7 @@ export default function subagentExtension(pi: ExtensionAPI): void {
    */
   const buildDescription = (
     injected: AgentDiscoveryResult | undefined,
+    withModel: boolean,
     selectableModels: AllowedModels,
     background: boolean,
   ): string => {
@@ -514,8 +524,11 @@ export default function subagentExtension(pi: ExtensionAPI): void {
       `Available agents: ${list}.`,
       runtimeNote,
     ];
-    if (selectableModels && selectableModels.length > 0) {
-      parts.push(`Models you may pass in \`model\`: ${selectableModels.join(", ")}.`);
+    if (withModel) {
+      parts.push(MODEL_RULE_DESCRIPTION);
+      if (selectableModels && selectableModels.length > 0) {
+        parts.push(`Models available: ${selectableModels.join(", ")}.`);
+      }
     }
     if (background) {
       parts.push(
@@ -683,7 +696,12 @@ export default function subagentExtension(pi: ExtensionAPI): void {
   const subagentTool: ToolDefinition<typeof SubagentParams, SubagentDetails> = {
     name: "subagent",
     label: "Subagent",
-    description: buildDescription(NO_DISCOVERY_INJECTION, NO_SELECTABLE_MODELS, NOT_ANNOUNCING_BACKGROUND),
+    description: buildDescription(
+      NO_DISCOVERY_INJECTION,
+      ANNOUNCING_MODEL_FIELD,
+      NO_SELECTABLE_MODELS,
+      NOT_ANNOUNCING_BACKGROUND,
+    ),
     parameters: SubagentParams,
 
     async execute(_toolCallId, params, signal, onUpdate, ctx) {
@@ -879,7 +897,7 @@ export default function subagentExtension(pi: ExtensionAPI): void {
     const withModel = getSubagentSettings().modelOverride !== "off" && models?.length !== 0;
     allowedModelsSnapshot = { models };
     const background = getSubagentSettings().backgroundSubagents && isRootSession();
-    const description = buildDescription(injected, withModel ? models : NO_SELECTABLE_MODELS, background);
+    const description = buildDescription(injected, withModel, models, background);
     const parameters = subagentParamsFor(withModel);
     if (description !== subagentTool.description || parameters !== subagentTool.parameters) {
       subagentTool.description = description;

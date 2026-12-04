@@ -58,10 +58,7 @@ const ControlParams = Type.Object({
   message: MESSAGE_PARAM,
   query: QUERY_PARAM,
   model: Type.Optional(
-    Type.String({
-      description:
-        "Optional model as provider/id for continue. Used only if allowed; the result shows the model actually used.",
-    }),
+    Type.String({ description: "Optional model override for subagent over the user's configuration." }),
   ),
 });
 

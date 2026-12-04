@@ -114,6 +114,14 @@ describe("tool description refreshed in session_start includes integration agent
     expect(refreshedDesc).toContain("integration-scout"); // now present
   });
 
+  it("factory-time description carries the rule for `model`: the full schema is registered before the settings are read", () => {
+    const { registrations } = registerExtension(() => {
+      /* no-op: nothing contributed */
+    });
+    expect(registrations[0].description).toContain("Pass `model` only when the user explicitly asks");
+    expect(registrations[0].description).not.toContain("Models available:");
+  });
+
   it("does not re-register when the agent list is unchanged (idempotent)", () => {
     // No integration agent contributed by the ready listener.
     const { registrations, emitter } = registerExtension(() => {
@@ -218,11 +226,22 @@ describe("selectable models + schema variant are frozen between refresh points",
     };
   };
 
+  /** Descriptions of the `model` property at the call level and per `tasks[]` / `chain[]` item. */
+  const modelDescriptions = (tool: ToolDefinition): Array<string | undefined> => {
+    type Prop = { description?: string; items?: { properties: Record<string, { description?: string }> } };
+    const props = (tool.parameters as { properties: Record<string, Prop> }).properties;
+    return [
+      props.model?.description,
+      props.tasks.items?.properties.model?.description,
+      props.chain.items?.properties.model?.description,
+    ];
+  };
+
   it("lists pi's enabled models in the description at session_start", () => {
     setTestSettings(null);
     const { registrations, emitter } = registerExtension();
     emitter.emit("session_start", { type: "session_start", reason: "startup" }, ctxWith(AVAILABLE));
-    expect(last(registrations).description).toContain("Models you may pass in `model`: zai/glm-5, local/qwen.");
+    expect(last(registrations).description).toContain("Models available: zai/glm-5, local/qwen.");
   });
 
   it("the agent-selectable-models key wins over enabled models", () => {
@@ -234,14 +253,16 @@ describe("selectable models + schema variant are frozen between refresh points",
     }));
     const { registrations, emitter } = registerExtension();
     emitter.emit("session_start", { type: "session_start", reason: "startup" }, ctxWith(AVAILABLE));
-    expect(last(registrations).description).toContain("Models you may pass in `model`: local/qwen.");
+    expect(last(registrations).description).toContain("Models available: local/qwen.");
   });
 
-  it("omits the models sentence when there is no list", () => {
+  it("without a list: the rule for `model` stays, the models sentence is omitted", () => {
     setTestSettings(null);
     const { registrations, emitter } = registerExtension();
     emitter.emit("session_start", { type: "session_start", reason: "startup" }, ctxWith([]));
-    expect(last(registrations).description).not.toContain("Models you may pass");
+    const description = last(registrations).description;
+    expect(description).toContain("Pass `model` only when the user explicitly asks");
+    expect(description).not.toContain("Models available:");
   });
 
   it("override off: registers the schema without model fields and no models sentence", () => {
@@ -249,7 +270,8 @@ describe("selectable models + schema variant are frozen between refresh points",
     const { registrations, emitter } = registerExtension();
     emitter.emit("session_start", { type: "session_start", reason: "startup" }, ctxWith(AVAILABLE));
     const tool = last(registrations);
-    expect(tool.description).not.toContain("Models you may pass");
+    expect(tool.description).not.toContain("Pass `model`");
+    expect(tool.description).not.toContain("Models available:");
     const fields = schemaFields(tool);
     expect(fields.call).not.toContain("model");
     expect(fields.task).not.toContain("model");
@@ -266,7 +288,8 @@ describe("selectable models + schema variant are frozen between refresh points",
     const { registrations, emitter } = registerExtension();
     emitter.emit("session_start", { type: "session_start", reason: "startup" }, ctxWith(AVAILABLE));
     const tool = last(registrations);
-    expect(tool.description).not.toContain("Models you may pass");
+    expect(tool.description).not.toContain("Pass `model`");
+    expect(tool.description).not.toContain("Models available:");
     const fields = schemaFields(tool);
     expect(fields.call).not.toContain("model");
     expect(fields.task).not.toContain("model");
@@ -280,6 +303,15 @@ describe("selectable models + schema variant are frozen between refresh points",
     expect(fields.call).toContain("model");
     expect(fields.task).toContain("model");
     expect(fields.chain).toContain("model");
+    // The rule and the list are announced together; the fields say only when to pass a model.
+    expect(last(registrations).description).toContain(
+      "Each subagent gets its model from the user's configuration. Pass `model` only when the user explicitly asks to use a specific model for a task or has explicitly allowed you to choose on your own. Models available: zai/glm-5, local/qwen.",
+    );
+    expect(modelDescriptions(last(registrations))).toEqual([
+      "Optional model override for subagent over the user's configuration.",
+      "Optional model override for subagent over the user's configuration; overrides the call-level model.",
+      "Optional model override for subagent over the user's configuration; overrides the call-level model.",
+    ]);
   });
 
   it("settings edits mid-session reach the description and schema only at the next compaction", () => {
@@ -307,6 +339,6 @@ describe("selectable models + schema variant are frozen between refresh points",
 
     emitter.emit("session_compact", { type: "session_compact", reason: "threshold" }, ctxWith([AVAILABLE[1]]));
     expect(registrations).toHaveLength(countAfterStart + 1);
-    expect(last(registrations).description).toContain("Models you may pass in `model`: local/qwen.");
+    expect(last(registrations).description).toContain("Models available: local/qwen.");
   });
 });
