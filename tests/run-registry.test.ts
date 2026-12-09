@@ -118,6 +118,82 @@ describe("dispatch records every run in the registry", () => {
     expect(result.isError).toBeUndefined();
   });
 
+  const AVAILABLE_MODELS = [
+    { provider: "zai", id: "glm-5" },
+    { provider: "local", id: "qwen" },
+  ];
+
+  /** Point the harness ctx at the given scoped models (pi's /scoped-models set) + parent model. */
+  const withScoped = (scoped: Array<{ provider: string; id: string }>) => {
+    Object.assign(h.ctx, {
+      model: { provider: "zai", id: "glm-5" },
+      modelRegistry: { getAvailable: () => AVAILABLE_MODELS },
+      scopedModels: scoped.map((model) => ({ model })),
+    });
+  };
+
+  const startSession = () => h.emitter.emit("session_start", { type: "session_start", reason: "startup" }, h.ctx);
+
+  it("dispatch honors a model added to the scoped set mid-session (after the description refresh)", async () => {
+    withScoped([AVAILABLE_MODELS[0]]);
+    startSession();
+    // The user adds local/qwen via /scoped-models mid-session: pi updates the live scoped set
+    // with no event, so no refresh point runs — dispatch must still accept the model.
+    withScoped(AVAILABLE_MODELS);
+    const pending = tool.execute(
+      "id",
+      { agent: "worker", task: "t", model: "local/qwen" },
+      NO_SIGNAL,
+      NO_UPDATES,
+      h.ctx,
+    );
+    await waitForProcs(h.procs, 1);
+    finishChild(h.procs[0], "done", EXIT_CODE_SUCCESS);
+    const result = await pending;
+    const text = (result.content[0] as { text: string }).text;
+    expect(text).toContain("completed · local/qwen");
+    expect(text).not.toContain("ignored");
+  });
+
+  it("dispatch rejects a model removed from the scoped set mid-session", async () => {
+    withScoped(AVAILABLE_MODELS);
+    startSession();
+    withScoped([AVAILABLE_MODELS[0]]);
+    const pending = tool.execute(
+      "id",
+      { agent: "worker", task: "t", model: "local/qwen" },
+      NO_SIGNAL,
+      NO_UPDATES,
+      h.ctx,
+    );
+    await waitForProcs(h.procs, 1);
+    finishChild(h.procs[0], "done", EXIT_CODE_SUCCESS);
+    const result = await pending;
+    const text = (result.content[0] as { text: string }).text;
+    expect(text).toContain("(requested local/qwen ignored: not in allowed models)");
+  });
+
+  it("clearing the last scoped model mid-session leaves any model request allowed", async () => {
+    withScoped([AVAILABLE_MODELS[0]]);
+    startSession();
+    // pi reports an empty scoped set both for "all models enabled" and "none enabled". With no
+    // agent-selectable-models key this means no restriction, so the description lists no models.
+    withScoped([]);
+    const pending = tool.execute(
+      "id",
+      { agent: "worker", task: "t", model: "local/qwen" },
+      NO_SIGNAL,
+      NO_UPDATES,
+      h.ctx,
+    );
+    await waitForProcs(h.procs, 1);
+    finishChild(h.procs[0], "done", EXIT_CODE_SUCCESS);
+    const result = await pending;
+    const text = (result.content[0] as { text: string }).text;
+    expect(text).toContain("completed · local/qwen");
+    expect(text).not.toContain("ignored");
+  });
+
   it("a failed single call is an error result carrying the failure reason", async () => {
     const pending = tool.execute("id", { agent: "worker", task: "t" }, NO_SIGNAL, NO_UPDATES, h.ctx);
     await waitForProcs(h.procs, 1);

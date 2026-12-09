@@ -185,9 +185,6 @@ function isRootSession(): boolean {
 /** Sentinel for buildDescription: no selectable-model list to announce. */
 const NO_SELECTABLE_MODELS: AllowedModels = null;
 
-/** Sentinel: no allowed-model snapshot taken yet (before the first refresh point). */
-const NO_ALLOWED_MODELS_SNAPSHOT: { models: AllowedModels } | null = null;
-
 // ── Injectable test hooks ──────────────────────────────────────────────────
 
 /** Injectable discoverAgents — tests can override via _setDiscoverAgents */
@@ -539,11 +536,6 @@ export default function subagentExtension(pi: ExtensionAPI): void {
     return parts.join(" ");
   };
 
-  /** The allowed-model set frozen at the last refresh point (session start / compaction), so the
-   *  models listed in the description and the ones accepted at dispatch never disagree. `null`
-   *  until the first refresh (dispatch then computes it from its own context). */
-  let allowedModelsSnapshot: { models: AllowedModels } | null = NO_ALLOWED_MODELS_SNAPSHOT;
-
   /** Everything a dispatch needs from the calling tool's context: agent discovery, visibility
    *  globs, model resolution, fork-session branching, and the shared run options. */
   const createDispatchContext = (ctx: ExtensionContext) => {
@@ -659,9 +651,17 @@ export default function subagentExtension(pi: ExtensionAPI): void {
     // invalidation takes effect), the hook array, the override mode, and the allowed-model
     // check, then applies the agent frontmatter / parent-model fallback so the result is the
     // model the subagent actually runs with (reported back to the calling agent).
+    // The allowed set is computed from THIS context's live scoped models on every dispatch:
+    // pi updates the scoped set mid-session (the /scoped-models selector) with no event and no
+    // refresh point, so a model added or removed there takes effect immediately. The tool
+    // description's model list stays frozen at the refresh points (see refreshTool), so a
+    // mid-session change may accept a model the description does not list yet (or reject one
+    // it still lists) until the next refresh. An empty scoped set means no restriction, not an
+    // empty allow-list: pi reports `[]` both when all models are enabled and when none is, so
+    // only an agent-selectable-models key can cap the choice in that case.
     const modelOverrideMode = getSubagentSettings().modelOverride;
     const availableRefs = availableModelRefs(ctx);
-    const allowedModels = allowedModelsSnapshot ? allowedModelsSnapshot.models : allowedModelsFor(ctx, availableRefs);
+    const allowedModels = allowedModelsFor(ctx, availableRefs);
     const checkRequested = (requested: string) => checkRequestedModel(requested, allowedModels, availableRefs);
     const resolveModelForAgent = (agentName: string, requested: string | undefined): ResolvedSubagentModel => {
       const modelConfig = _loadSubagentModelConfig(globalSettingsDir, process.cwd());
@@ -895,7 +895,6 @@ export default function subagentExtension(pi: ExtensionAPI): void {
     const models = allowedModelsFor(ctx, availableModelRefs(ctx));
     // An explicitly empty allowed set means no model may be chosen: offer no `model` parameter.
     const withModel = getSubagentSettings().modelOverride !== "off" && models?.length !== 0;
-    allowedModelsSnapshot = { models };
     const background = getSubagentSettings().backgroundSubagents && isRootSession();
     const description = buildDescription(injected, withModel, models, background);
     const parameters = subagentParamsFor(withModel);
