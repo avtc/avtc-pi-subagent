@@ -424,6 +424,29 @@ describe("subagents panel", () => {
     await settle();
   });
 
+  it("a queued run can be steered: the message waits for its start", async () => {
+    await setup({ subagentConcurrency: 1 }, NO_STDIN, {
+      tasks: [
+        { agent: "worker", task: "a" },
+        { agent: "reviewer", task: "b" },
+      ],
+    });
+    await waitForProcs(h.procs, 1);
+    panel.handleInput(DOWN); // the call header → s1
+    panel.handleInput(DOWN); // → s2 (queued)
+    panel.handleInput(ENTER);
+    expect(screen()).toContain("s steer");
+    panel.handleInput("s");
+    for (const ch of "go left") panel.handleInput(ch);
+    panel.handleInput(ENTER);
+    expect(screen()).toContain("Queued.");
+    expect(getRun("s2")?.queuedMessages).toEqual(["go left"]);
+    finishChild(h.procs[0], "done", EXIT_CODE_SUCCESS);
+    await waitForProcs(h.procs, 2);
+    finishChild(h.procs[1], "done", EXIT_CODE_SUCCESS);
+    await settle();
+  });
+
   it("JSON runs offer no steering", async () => {
     await setup({}, NO_STDIN, { agent: "worker", task: "a" });
     await waitForProcs(h.procs, 1);

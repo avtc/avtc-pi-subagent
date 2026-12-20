@@ -3,8 +3,9 @@
 
 /**
  * `subagent_control` — lets the agent manage the subagents of its session: list them, steer a
- * running one, stop a run or a whole call, and continue a run (a follow-up message for a running
- * RPC child; a resumed session for a finished or stopped one). Registered in the root session only.
+ * running or queued one, stop a run or a whole call, and continue a run (a follow-up message for a
+ * running RPC child; a message held until a queued one starts; a resumed session for a finished or
+ * stopped one). Registered in the root session only.
  */
 
 import { StringEnum } from "@earendil-works/pi-ai";
@@ -20,6 +21,7 @@ import {
   getRun,
   isTerminal,
   listRuns,
+  queueMessage,
   requestStop,
   runsOf,
   type SubagentCall,
@@ -30,7 +32,7 @@ import { compileQuery, formatSearchList, listLine, SEARCH_TIMEOUT_MS, searchRuns
 import type { BackgroundStartDetails, SubagentDetails, ThemeLike } from "./types.js";
 
 const CONTROL_DESCRIPTION =
-  "Manage subagents of this session. Actions: list — every subagent with id, status, model, and session file, or only those matching a regex query; steer — send a message to a running subagent, applied at its next turn boundary (RPC spawn mode only); stop — stop a running or queued subagent (subagent id) or all subagents of a call (call id); continue — send a new message to a subagent: a running one handles it after its current turn, a finished or stopped one resumes its session.";
+  "Manage subagents of this session. Actions: list — every subagent with id, status, model, and session file, or only those matching a regex query; steer — send a message to a running or queued subagent: a running one applies it at its next turn boundary (RPC spawn mode only), a queued one gets it with its task when it starts; stop — stop a running or queued subagent (subagent id) or all subagents of a call (call id); continue — send a new message to a subagent: a running one handles it after its current turn, a queued one gets it with its task when it starts, a finished or stopped one resumes its session.";
 
 const ACTIONS = ["list", "steer", "stop", "continue"] as const;
 type ControlAction = (typeof ACTIONS)[number];
@@ -126,8 +128,14 @@ function targetRun(id: string): SubagentRun | ControlResult {
   return fail(`Unknown id: ${id}. Use action list to see subagent and call ids.`);
 }
 
+/** The answer to a message held for a run that waits to start. */
+function queued(run: SubagentRun): ControlResult {
+  return ok(`Message queued for ${run.id}; the subagent gets it with its task when it starts.`, NO_DETAILS);
+}
+
 function steer(run: SubagentRun, message: string): ControlResult {
   const outcome = steerRun(run, message);
+  if (outcome === "queued") return queued(run);
   if (outcome === "json-mode") return fail(`Steering needs RPC spawn mode; subagent ${run.id} runs in JSON mode.`);
   if (outcome === "not-running") return notRunning(run);
   return ok(`Message sent to ${run.id}; it applies at the subagent's next turn boundary.`, NO_DETAILS);
@@ -183,6 +191,7 @@ async function continueRun(
   ctx: ExtensionContext,
   deps: ControlToolDeps,
 ): Promise<ControlResult> {
+  if (queueMessage(run, message)) return queued(run);
   if (run.status === "running" && run.handle) {
     if (run.handle.spawnMode === "json") {
       return fail(`Subagent ${run.id} is still running in JSON mode and cannot receive messages; wait for its report.`);

@@ -49,6 +49,7 @@ function run(
     background: true,
     result: status === "skipped" ? undefined : result,
     handle: undefined,
+    queuedMessages: [],
     transcript: createTranscript(),
     deliveredAnswer: undefined,
     restored: false,

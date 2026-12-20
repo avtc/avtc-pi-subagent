@@ -152,6 +152,7 @@ function restoreRun(r: RunRecord, call: SubagentCall): SubagentRun {
     background: call.background,
     result,
     handle: undefined,
+    queuedMessages: [],
     transcript: createTranscript(),
     deliveredAnswer: r.deliveredAnswer,
     restored: true,

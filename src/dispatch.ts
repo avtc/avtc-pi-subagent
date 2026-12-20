@@ -288,6 +288,7 @@ async function runOne(
     onHandle: (handle) => {
       run.handle = handle;
     },
+    takeQueuedMessages: () => run.queuedMessages?.splice(0) ?? [],
     onStart: (live) => {
       run.status = "running";
       run.started = true;

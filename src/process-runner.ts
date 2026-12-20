@@ -149,6 +149,13 @@ export async function mapWithConcurrencyLimit<TIn, TOut>(
   return results;
 }
 
+/** The first prompt of a run followed by the messages sent while it waited to start (unchanged
+ *  when there are none). */
+export function withQueuedMessages(prompt: string, messages: readonly string[]): string {
+  if (messages.length === 0) return prompt;
+  return `${prompt}\n\nMessages sent while this task was waiting to start (oldest first):\n\n${messages.join("\n\n")}`;
+}
+
 export function writePromptToTempFile(tmpDir: string, agentName: string, prompt: string): { filePath: string } {
   const safeName = agentName.replace(/[^\w.-]+/g, "_");
   const filePath = path.join(tmpDir, `prompt-${safeName}.md`);
@@ -259,6 +266,9 @@ export interface RunSingleAgentOptions {
   resumeFrom?: SingleResult;
   /** Receives the run's control handle before the run is admitted. */
   onHandle?: (handle: RunHandle) => void;
+  /** Hands over the messages sent while the run waited to start (called once, when it is admitted);
+   *  they are appended to its first prompt. */
+  takeQueuedMessages?: () => string[];
   /** Called once the child process has started, with the live result the run keeps updating. */
   onStart?: (result: SingleResult) => void;
   /** Receives every parsed child stream event (activity events, not RPC acks). */
@@ -377,6 +387,7 @@ export async function runSingleAgent(
     message,
     resumeFrom,
     onHandle,
+    takeQueuedMessages,
     onStart,
     onEvent,
     parentModel,
@@ -522,6 +533,13 @@ export async function runSingleAgent(
     return currentResult;
   }
   try {
+    // Taken once the run is admitted. Nothing yields between here and `onStart` (which marks the
+    // run running), so a message sent before this point is in the queue and a later one reaches
+    // the running child.
+    const queuedMessages = takeQueuedMessages?.() ?? [];
+    for (const queued of queuedMessages) {
+      pushMessageEvent(currentResult.progress, "steer", stripControlChars(queued.replace(/\s+/g, " ")));
+    }
     tmpDir = _fsProxy.mkdtempSync(path.join(os.tmpdir(), "pi-subagent-"));
     // rpcMessage: the stdin `prompt` command's message for RPC. Declared at this outer
     // scope because forkInstruction is const-scoped to the if(isFork) block and is not
@@ -529,7 +547,10 @@ export async function runSingleAgent(
     let rpcMessage: string | undefined;
     if (isFork) {
       // FORK MODE: Cache-optimized path
-      const forkInstruction = message ?? buildForkInstruction(agentWithTemplates, task);
+      const forkInstruction = withQueuedMessages(
+        message ?? buildForkInstruction(agentWithTemplates, task),
+        queuedMessages,
+      );
       rpcMessage = forkInstruction;
       // Pass fork instruction as positional arg (pi core collects into messages[]).
       // NOT using @file syntax — file-processor wraps @file content in <file> tags.
@@ -542,7 +563,7 @@ export async function runSingleAgent(
         tmpPromptPath = tmp.filePath;
         args.push("--append-system-prompt", tmpPromptPath); // BOTH modes — an arg, not the payload
       }
-      rpcMessage = message ?? `Task: ${task}`;
+      rpcMessage = withQueuedMessages(message ?? `Task: ${task}`, queuedMessages);
       if (spawnMode !== "rpc") args.push(rpcMessage); // RPC delivers the payload via stdin, not a positional arg
     }
 

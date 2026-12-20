@@ -7,7 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ConcurrencyGate } from "../src/concurrency.js";
 import { _resetAllTestHooks, _setSpawn } from "../src/extension.js";
 import { ProcessRegistry } from "../src/lifecycle.js";
-import { NO_STEP, type RunSingleAgentOptions, runSingleAgent } from "../src/process-runner.js";
+import { NO_STEP, type RunSingleAgentOptions, runSingleAgent, withQueuedMessages } from "../src/process-runner.js";
 import { getRun } from "../src/run-registry.js";
 import {
   assistantEnd,
@@ -24,6 +24,7 @@ const WITH_STDIN = true;
 const NO_STDIN = false;
 const NO_SIGNAL: AbortSignal | undefined = undefined;
 const NO_UPDATES: Parameters<ToolDefinition["execute"]>[3] = undefined;
+const QUEUED_HEADER = "\n\nMessages sent while this task was waiting to start (oldest first):\n\n";
 /** RPC done-detection settle window (process-runner). */
 const SETTLE_MS = 2_000;
 
@@ -82,6 +83,23 @@ describe("resuming an existing session", () => {
     const args = await runWith({ sessionFile: "/sessions/fork.jsonl", isFork: true, message: "Continue." });
     expect(args).toContain("Continue.");
     expect(args).not.toContain("--append-system-prompt");
+  });
+
+  it("messages sent while the run waited follow its first prompt: resume message or fork instruction", async () => {
+    const resumed = await runWith({
+      sessionFile: "/sessions/s1.jsonl",
+      message: "Continue.",
+      takeQueuedMessages: () => ["also docs"],
+    });
+    expect(resumed).toContain(`Continue.${QUEUED_HEADER}also docs`);
+
+    const forked = await runWith({ forkSessionFile: "/sessions/fork.jsonl", takeQueuedMessages: () => ["a", "b"] });
+    const instruction = forked.find((a) => a.endsWith(`${QUEUED_HEADER}a\n\nb`));
+    expect(instruction).toContain("the task"); // the fork instruction carries the task, then the messages
+  });
+
+  it("without queued messages the first prompt is unchanged", () => {
+    expect(withQueuedMessages("Task: t", [])).toBe("Task: t");
   });
 });
 

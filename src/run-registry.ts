@@ -54,6 +54,10 @@ export interface SubagentRun {
   result: SingleResult | undefined;
   /** Control handle while the run is queued or running. */
   handle: RunHandle | undefined;
+  /** Messages sent while the run waited to start; it gets them with its task when it starts.
+   *  Undefined on a run recorded before a /reload by a module instance that does not read them
+   *  (that instance starts the run), so such a run takes no messages. */
+  queuedMessages?: string[];
   /** The conversation as it streams (panel full view). */
   readonly transcript: Transcript;
   /** The last message of this run that reached the agent (in a report or a tool result). */
@@ -214,6 +218,7 @@ export function createRun(call: SubagentCall, init: NewRun): SubagentRun {
     background: call.background,
     result: undefined,
     handle: undefined,
+    queuedMessages: [],
     transcript: createTranscript(),
     deliveredAnswer: undefined,
     restored: false,
@@ -293,13 +298,29 @@ export function requestStop(run: SubagentRun): boolean {
   return true;
 }
 
-/** Whether a message can be steered into `run` now (running in RPC spawn mode). */
-export function canSteer(run: SubagentRun): boolean {
-  return run.status === "running" && run.handle?.spawnMode === "rpc";
+/** Whether `run` is waiting to start, will start (no stop was requested), and gets the messages
+ *  held for it when it does. */
+function waitsToStart(run: SubagentRun): boolean {
+  return run.status === "queued" && !run.stopRequested && run.queuedMessages !== undefined;
 }
 
-/** Steer `run` with `message` (applied at its next turn boundary). */
-export function steerRun(run: SubagentRun, message: string): "sent" | "not-running" | "json-mode" {
+/** Whether a message can be steered into `run` now: running in RPC spawn mode, or waiting to start. */
+export function canSteer(run: SubagentRun): boolean {
+  return waitsToStart(run) || (run.status === "running" && run.handle?.spawnMode === "rpc");
+}
+
+/** Hold `message` for a run that waits to start: it gets the message with its task when it starts.
+ *  False when the run is not waiting to start. */
+export function queueMessage(run: SubagentRun, message: string): boolean {
+  if (!waitsToStart(run)) return false;
+  run.queuedMessages?.push(message);
+  return true;
+}
+
+/** Steer `run` with `message`: a running run applies it at its next turn boundary (RPC spawn mode),
+ *  a run waiting to start gets it with its task. */
+export function steerRun(run: SubagentRun, message: string): "sent" | "queued" | "not-running" | "json-mode" {
+  if (queueMessage(run, message)) return "queued";
   if (run.status !== "running" || !run.handle) return "not-running";
   if (run.handle.spawnMode === "json") return "json-mode";
   return run.handle.steer(message) ? "sent" : "not-running";

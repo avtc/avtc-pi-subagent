@@ -37,6 +37,9 @@ const settle = async () => {
   for (let i = 0; i < 20; i++) await new Promise((r) => setTimeout(r, 1));
 };
 
+const QUEUED_S2 = "Message queued for s2; the subagent gets it with its task when it starts.";
+const QUEUED_HEADER = "\n\nMessages sent while this task was waiting to start (oldest first):\n\n";
+
 type MockStdin = { write: ReturnType<typeof vi.fn>; end: ReturnType<typeof vi.fn> };
 const stdinCommands = (proc: ChildProcess) =>
   (proc.stdin as unknown as MockStdin).write.mock.calls.map((c) => JSON.parse(String(c[0])) as Record<string, unknown>);
@@ -57,6 +60,8 @@ describe("subagent_control", () => {
   const ctl = (params: Record<string, unknown>) => control.execute("ctl", params, NO_SIGNAL, NO_UPDATES, h.ctx);
   const dispatch = (params: Record<string, unknown>) => subagent.execute("sub", params, NO_SIGNAL, NO_UPDATES, h.ctx);
   const reports = () => h.pi.sendMessage.mock.calls.map((c) => c[0].content[0].text as string);
+  /** The arguments of the `n`-th spawned child (0-based). */
+  const spawnArgs = (n: number) => h.spawnMock.mock.calls[n][1] as string[];
 
   beforeEach(() => {
     _resetAllTestHooks();
@@ -199,6 +204,57 @@ describe("subagent_control", () => {
       expect(textOf(await ctl({ action: "steer", id: "s1", message: "x" }))).toBe(
         "Subagent s1 is not running (status: completed).",
       );
+    });
+
+    it("a chain step waiting for the previous one gets the messages with its task when it starts", async () => {
+      setup({}, NO_STDIN);
+      await dispatch({
+        chain: [
+          { agent: "worker", task: "a" },
+          { agent: "reviewer", task: "b {previous}" },
+        ],
+      });
+      await waitForProcs(h.procs, 1);
+      const first = await ctl({ action: "steer", id: "s2", message: "first\ncorrection" });
+      expect(textOf(first)).toBe(QUEUED_S2);
+      expect(first.isError).toBeUndefined();
+      expect(textOf(await ctl({ action: "steer", id: "s2", message: "second correction" }))).toBe(QUEUED_S2);
+
+      finishChild(h.procs[0], "a done", EXIT_CODE_SUCCESS);
+      await waitForProcs(h.procs, 2);
+      expect(spawnArgs(1)).toContain(
+        `Task: b a done${QUEUED_HEADER}first\ncorrection\n\nsecond correction`, // JSON: the prompt is an argument
+      );
+      expect(getRun("s2")?.queuedMessages).toEqual([]);
+      const messages = getRun("s2")?.result?.progress.recentTools.filter((e) => e.kind === "message");
+      expect(messages?.map((e) => [e.tool, e.args])).toEqual([
+        ["steer", "first correction"],
+        ["steer", "second correction"],
+      ]);
+      finishChild(h.procs[1], "b done", EXIT_CODE_SUCCESS);
+      await settle();
+    });
+
+    it("RPC: a run waiting for a slot gets the message in its first prompt, not as a later steer", async () => {
+      setup({ spawnMode: "rpc", subagentConcurrency: 1 }, WITH_STDIN);
+      await dispatch({
+        tasks: [
+          { agent: "worker", task: "a" },
+          { agent: "reviewer", task: "b" },
+        ],
+      });
+      await waitForProcs(h.procs, 1);
+      await settle();
+      expect(getRun("s2")?.status).toBe("queued");
+      expect(textOf(await ctl({ action: "steer", id: "s2", message: "use the new API" }))).toBe(QUEUED_S2);
+
+      finishChild(h.procs[0], "a done", EXIT_CODE_SUCCESS);
+      await waitForProcs(h.procs, 2);
+      const commands = stdinCommands(h.procs[1]);
+      expect(commands[0]).toMatchObject({ type: "prompt", message: `Task: b${QUEUED_HEADER}use the new API` });
+      expect(commands.some((c) => c.streamingBehavior === "steer")).toBe(false);
+      finishChild(h.procs[1], "b done", EXIT_CODE_SUCCESS);
+      await settle();
     });
   });
 
@@ -395,6 +451,26 @@ describe("subagent_control", () => {
       const text = textOf(await pending);
       expect(text.startsWith("Subagent call c2 finished: 1/1 completed.")).toBe(true);
       expect(text.endsWith("\nsecond")).toBe(true);
+    });
+
+    it("a queued run: the message goes with its task when it starts", async () => {
+      setup({ subagentConcurrency: 1 }, NO_STDIN);
+      await dispatch({
+        tasks: [
+          { agent: "worker", task: "a" },
+          { agent: "reviewer", task: "b" },
+        ],
+      });
+      await waitForProcs(h.procs, 1);
+      await settle();
+      expect(textOf(await ctl({ action: "continue", id: "s2", message: "also docs" }))).toBe(QUEUED_S2);
+
+      finishChild(h.procs[0], "a done", EXIT_CODE_SUCCESS);
+      await waitForProcs(h.procs, 2);
+      expect(spawnArgs(1)).toContain(`Task: b${QUEUED_HEADER}also docs`);
+      expect(getCall("c2")).toBeUndefined(); // no new call: the run's own call delivers the answer
+      finishChild(h.procs[1], "b done", EXIT_CODE_SUCCESS);
+      await settle();
     });
 
     it("a run stopped before it started has no session to continue", async () => {

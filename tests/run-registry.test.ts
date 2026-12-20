@@ -6,12 +6,16 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { _resetAllTestHooks } from "../src/extension.js";
 import {
   _resetRunRegistry,
+  canSteer,
   createCall,
   createRun,
   getCall,
   getRun,
+  queueMessage,
+  requestStop,
   sharedGate,
   sharedProcessRegistry,
+  steerRun,
 } from "../src/run-registry.js";
 import {
   createDispatchHarness,
@@ -66,6 +70,31 @@ describe("run registry", () => {
     expect(sharedGate(() => 7)).toBe(gate);
     expect(gate.limit).toBe(7);
     expect(sharedProcessRegistry()).toBe(sharedProcessRegistry());
+  });
+
+  it("a run waiting to start holds messages in order (steer or continue) and can be steered", () => {
+    const run = createRun(createCall("chain", FOREGROUND), NEW_RUN);
+    expect(canSteer(run)).toBe(true);
+    expect(steerRun(run, "first")).toBe("queued");
+    expect(queueMessage(run, "second")).toBe(true);
+    expect(run.queuedMessages).toEqual(["first", "second"]);
+  });
+
+  it("a run that will not start (stop requested) or has ended holds no messages", () => {
+    const stopping = createRun(createCall("single", FOREGROUND), NEW_RUN);
+    requestStop(stopping);
+    expect(canSteer(stopping)).toBe(false);
+    expect(steerRun(stopping, "x")).toBe("not-running");
+
+    const ended = createRun(createCall("single", FOREGROUND), NEW_RUN);
+    ended.status = "completed";
+    expect(queueMessage(ended, "x")).toBe(false);
+    expect([stopping.queuedMessages, ended.queuedMessages]).toEqual([[], []]);
+
+    const recordedBeforeReload = createRun(createCall("single", FOREGROUND), NEW_RUN);
+    recordedBeforeReload.queuedMessages = undefined; // its starter does not read held messages
+    expect(canSteer(recordedBeforeReload)).toBe(false);
+    expect(steerRun(recordedBeforeReload, "x")).toBe("not-running");
   });
 });
 

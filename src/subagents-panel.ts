@@ -4,7 +4,8 @@
 /**
  * The subagents panel (overlay): a list of the session's calls and runs drawn with the collapsed
  * progress renderer, and a detail view of one run drawn with the expanded renderer. From either
- * view the user can stop a run; from the detail view also steer it (RPC, while running).
+ * view the user can stop a run; from the detail view also steer it (RPC while running, or while it
+ * is queued).
  */
 
 import {
@@ -486,7 +487,9 @@ export class SubagentsPanel implements Component {
   private startSteer(run: SubagentRun): void {
     this.openInput(`Steer ${run.id}: `, (text) => {
       const current = getRun(run.id);
-      if (current && steerRun(current, text) === "sent") this.note(this.theme.fg("success", "Sent."));
+      const outcome = current ? steerRun(current, text) : "not-running";
+      if (outcome === "sent") this.note(this.theme.fg("success", "Sent."));
+      else if (outcome === "queued") this.note(this.theme.fg("success", "Queued."));
       else this.note(this.theme.fg("error", `Could not send to ${run.id}: ${current ? current.status : "unknown id"}`));
     });
   }
